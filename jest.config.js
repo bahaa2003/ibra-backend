@@ -1,6 +1,7 @@
 /** @type {import('jest').Config} */
 module.exports = {
     testEnvironment: 'node',
+    setupFilesAfterEnv: ['./src/tests/networkGuard.js'],
     testMatch: ['**/__tests__/**/*.test.js', '**/src/tests/**/*.test.js'],
     testTimeout: 60000, // mongodb-memory-server can be slow on first run
     // Let Jest handle the global setup/teardown

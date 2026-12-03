@@ -5,9 +5,17 @@ const mongoose = require('mongoose');
 const connectDB = async () => {
   try {
     const conn = await mongoose.connect(process.env.MONGO_URI, {
-      // Modern Mongoose doesn't need deprecated options
+      autoIndex:process.env.NODE_ENV !== 'production',
     });
-    console.log(`✅ MongoDB Connected: ${conn.connection.host}`);
+    if (process.env.NODE_ENV === 'production') {
+      const topology = await conn.connection.db.admin().command({ hello: 1 });
+      if (!topology.setName && topology.msg !== 'isdbgrid') throw new Error('MongoDB replica set or mongos required for financial transactions.');
+      const mfaIndexes=await conn.connection.db.collection('mfachallenges').indexes();
+      if(!mfaIndexes.some(index=>index.key.digest===1&&index.unique)||!mfaIndexes.some(index=>index.key.expiresAt===1&&index.expireAfterSeconds===0))throw new Error('MFA challenge index migration required.');
+      const indexes=await conn.connection.db.collection('orders').indexes();
+      for(const name of ['unique_user_idempotency_key_v2','orderNumber_unique_v2'])if(!indexes.some(index=>index.name===name))throw new Error('Reviewed security index migration is required before production startup.');
+    }
+    console.log('MongoDB connected');
   } catch (error) {
     console.error(`❌ MongoDB Connection Error: ${error.message}`);
     process.exit(1);

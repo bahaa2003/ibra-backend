@@ -2,6 +2,7 @@
 
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const config = require('../../config/config');
 
 /**
@@ -131,6 +132,13 @@ const userSchema = new mongoose.Schema(
             select: false,
             default: null,
         },
+
+        totpEnabled: { type: Boolean, default: false },
+        totpSecret: { type: String, select: false, default: null },
+        totpLastStep: { type: Number, select: false, default: -1 },
+        recoveryHashes: { type: [String], select: false, default: [] },
+        sessionVersion: { type: String, default: '0', select: false },
+        twoFactorAttempts: { type: Number, default: 0, select: false },
 
         isTwoFactorEnabled: {
             type: Boolean,
@@ -334,8 +342,35 @@ userSchema.virtual('availableCredit').get(function () {
     return parseFloat((this.creditLimit - this.creditUsed).toFixed(2));
 });
 
+const securityFields = ['password', 'email', 'role', 'permissions', 'status', 'deletedAt', 'isTwoFactorEnabled', 'totpEnabled', 'totpSecret', 'recoveryHashes'];
+userSchema.pre('save', function (next) {
+    if (!this.isNew && securityFields.some((field) => this.isModified(field))) {
+        this.sessionVersion = crypto.randomUUID();
+        this.apiToken = null;
+        this.twoFactorOtp = null;
+        this.twoFactorTempToken = null;
+        this.twoFactorOtpExpires = null;
+        this.twoFactorTempTokenExpires = null;
+        for (const field of ['apiToken','twoFactorOtp','twoFactorTempToken','twoFactorOtpExpires','twoFactorTempTokenExpires']) this.markModified(field);
+    }
+    next();
+});
+for (const operation of ['findOneAndUpdate', 'updateOne', 'updateMany']) {
+    userSchema.pre(operation, function (next) {
+        const update = this.getUpdate();
+        if (!Array.isArray(update) && update && securityFields.some((field) =>
+            Object.hasOwn(update, field) || Object.hasOwn(update.$set || {}, field) || Object.hasOwn(update.$unset || {}, field))) {
+            update.$set = { ...update.$set, sessionVersion: crypto.randomUUID(), apiToken:null,
+                twoFactorOtp: null, twoFactorTempToken: null, twoFactorOtpExpires: null, twoFactorTempTokenExpires: null };
+        }
+        next();
+    });
+}
 // ─── Pre-save Hook: Hash Password ────────────────────────────────────────────
 userSchema.pre('save', async function (next) {
+    if (this.isModified('apiToken') && this.apiToken && !/^sha256:[a-f0-9]{64}$/.test(this.apiToken)) {
+        this.apiToken = 'sha256:' + crypto.createHash('sha256').update(this.apiToken).digest('hex');
+    }
     // Skip if no password set (OAuth users) or password not modified
     if (!this.password || !this.isModified('password')) return next();
     this.password = await bcrypt.hash(this.password, config.bcrypt.rounds);
@@ -352,6 +387,7 @@ userSchema.methods.comparePassword = async function (candidatePassword) {
  */
 userSchema.methods.toSafeObject = function () {
     const obj = this.toObject();
+    for (const field of ['totpSecret','totpLastStep','recoveryHashes']) delete obj[field];
     delete obj.password;
     delete obj.emailVerificationToken;
     delete obj.emailVerificationExpires;
@@ -360,6 +396,8 @@ userSchema.methods.toSafeObject = function () {
     delete obj.twoFactorTempToken;
     delete obj.twoFactorTempTokenExpires;
     delete obj.apiToken;
+    delete obj.sessionVersion;
+    delete obj.twoFactorAttempts;
     return obj;
 };
 

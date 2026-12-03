@@ -1,6 +1,7 @@
 'use strict';
 
-const jwt = require('jsonwebtoken');
+const tokens = require('../security/tokens');
+const { AppError } = require('../errors/AppError');
 const config = require('../../config/config');
 const { AuthenticationError } = require('../errors/AppError');
 const catchAsync = require('../utils/catchAsync');
@@ -28,9 +29,9 @@ const authenticate = catchAsync(async (req, res, next) => {
     }
 
     // 2. Verify signature
-    const decoded = jwt.verify(token, config.jwt.secret);
+    const decoded = tokens.verify(token);
 
-    if (decoded.purpose) {
+    if (decoded.purpose !== 'access') {
         throw new AuthenticationError(
             decoded.purpose === '2fa-pending'
                 ? 'Two-factor verification is required before accessing this resource.'
@@ -39,9 +40,13 @@ const authenticate = catchAsync(async (req, res, next) => {
     }
 
     // 3. Confirm user still exists
-    const currentUser = await User.findById(decoded.id);
-    if (!currentUser) {
+    const currentUser = await User.findById(decoded.id).select('+sessionVersion');
+    if (!currentUser || currentUser.deletedAt) {
         throw new AuthenticationError('The user belonging to this token no longer exists.');
+    }
+
+    if ((currentUser.sessionVersion || '0') !== decoded.sessionVersion) {
+        throw new AppError('Session revoked. Please log in again.', 401, 'SESSION_REVOKED');
     }
 
     // 4. Status gate — only ACTIVE users can use authenticated routes
@@ -52,6 +57,12 @@ const authenticate = catchAsync(async (req, res, next) => {
         );
     }
 
+    if (tokens.requiresMfa(currentUser) && (!decoded.mfa || (tokens.privileged(currentUser) && !currentUser.totpEnabled))) {
+        throw new AppError('Authenticator enrollment or verification required.', 403, 'MFA_REQUIRED');
+    }
+    req.auth = decoded;
+    req.user = currentUser;
+    require('../security/stepUp').guard(req);
     // 5. Attach to request
     req.user = currentUser;
 
@@ -70,6 +81,8 @@ const authenticate = catchAsync(async (req, res, next) => {
         userAgent: req.headers['user-agent'] || null,
     };
 
+    const context = require('../security/requestContext').storage.getStore();
+    if (context) Object.assign(context,req.auditContext);
     next();
 });
 

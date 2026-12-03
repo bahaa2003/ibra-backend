@@ -65,6 +65,7 @@ const makeOrderDoc = async (userId, overrides = {}) => {
         creditUsedAmount: 0,
         status: ORDER_STATUS.PROCESSING,
         executionType: ORDER_EXECUTION_TYPES.AUTOMATIC,
+        providerOrderId: 100,
         ...overrides,
     }]);
     return order;
@@ -84,18 +85,19 @@ describe('[1] Status Mapper', () => {
     });
 
     it("maps 'Cancelled' to FAILED", () => {
-        expect(toInternalStatus('Cancelled')).toBe(ORDER_STATUS.FAILED);
+        expect(toInternalStatus('Cancelled')).toBe(ORDER_STATUS.CANCELED);
     });
 
     it('is case-insensitive', () => {
         expect(toInternalStatus('COMPLETED')).toBe(ORDER_STATUS.COMPLETED);
         expect(toInternalStatus('pending')).toBe(ORDER_STATUS.PROCESSING);
-        expect(toInternalStatus('cancelled')).toBe(ORDER_STATUS.FAILED);
-        expect(toInternalStatus('canceled')).toBe(ORDER_STATUS.FAILED);
+        expect(toInternalStatus('cancelled')).toBe(ORDER_STATUS.CANCELED);
+        expect(toInternalStatus('canceled')).toBe(ORDER_STATUS.CANCELED);
     });
 
     it('throws on unknown status', () => {
-        expect(() => toInternalStatus('Unknown')).toThrow(/Unknown provider status/);
+        expect(toInternalStatus('Unknown')).toBe(ORDER_STATUS.PROCESSING);
+        expect(requiresRefund('Unknown')).toBe(false);
     });
 
     it('isTerminal returns true for Completed and Cancelled', () => {
@@ -290,6 +292,7 @@ describe('[3] refundFailedOrder -- idempotency', () => {
     it('first call credits wallet and sets refunded=true', async () => {
         const order = await makeOrderDoc(customer._id, {
             walletDeducted: 80,
+            status: ORDER_STATUS.FAILED,
             creditUsedAmount: 0,
             totalPrice: 80,
             unitPrice: 80,
@@ -308,7 +311,7 @@ describe('[3] refundFailedOrder -- idempotency', () => {
     });
 
     it('second call returns false (no double-credit)', async () => {
-        const order = await makeOrderDoc(customer._id);
+        const order = await makeOrderDoc(customer._id, { status: ORDER_STATUS.FAILED });
 
         await refundFailedOrder(order);
         const secondResult = await refundFailedOrder(order);
@@ -317,7 +320,7 @@ describe('[3] refundFailedOrder -- idempotency', () => {
     });
 
     it('creates exactly one REFUND WalletTransaction', async () => {
-        const order = await makeOrderDoc(customer._id);
+        const order = await makeOrderDoc(customer._id, { status: ORDER_STATUS.FAILED });
 
         await refundFailedOrder(order);
         await refundFailedOrder(order); // second attempt -- no-op
@@ -367,7 +370,7 @@ describe('[4] processOrderStatusResult', () => {
 
         expect(result.action).toBe('failed');
         const fresh = await Order.findById(order._id);
-        expect(fresh.status).toBe(ORDER_STATUS.FAILED);
+        expect(fresh.status).toBe(ORDER_STATUS.CANCELED);
         expect(fresh.refunded).toBe(true);
     });
 
@@ -386,7 +389,7 @@ describe('[4] processOrderStatusResult', () => {
         expect(fresh.retryCount).toBe(3);
     });
 
-    it(`Pending at retry limit (${MAX_RETRY_COUNT}) -> FAILED + refund`, async () => {
+    it(`Pending at retry limit (${MAX_RETRY_COUNT}) -> manual review without refund`, async () => {
         const order = await makeOrderDoc(customer._id, { retryCount: MAX_RETRY_COUNT - 1 });
 
         const result = await processOrderStatusResult(order, {
@@ -395,10 +398,11 @@ describe('[4] processOrderStatusResult', () => {
             rawResponse: { status: 'Pending' },
         });
 
-        expect(result.action).toBe('failed');
+        expect(result.action).toBe('pending');
         const fresh = await Order.findById(order._id);
-        expect(fresh.status).toBe(ORDER_STATUS.FAILED);
-        expect(fresh.refunded).toBe(true);
+        expect(fresh.status).toBe(ORDER_STATUS.MANUAL_REVIEW);
+        expect(fresh.refunded).toBe(false);
+        expect(await WalletTransaction.countDocuments({ reference: order._id, type: 'REFUND' })).toBe(0);
     });
 
     it('skips order that is not PROCESSING', async () => {
@@ -450,7 +454,7 @@ describe('[5] pollProcessingOrders -- cron batch', () => {
         const freshO1 = await Order.findById(o1._id);
         const freshO3 = await Order.findById(o3._id);
         expect(freshO1.status).toBe(ORDER_STATUS.COMPLETED);
-        expect(freshO3.status).toBe(ORDER_STATUS.FAILED);
+        expect(freshO3.status).toBe(ORDER_STATUS.CANCELED);
     });
 
     it('completed orders are NOT included in the next poll', async () => {
@@ -546,7 +550,7 @@ describe('[6] createOrder -- AUTOMATIC executionType', () => {
         expect(order.executionType).toBe(ORDER_EXECUTION_TYPES.AUTOMATIC);
     });
 
-    it('AUTOMATIC product WITHOUT provider -> order status is PENDING', async () => {
+    it('AUTOMATIC product without an adapter starts fulfillment for safe resolution', async () => {
         const { order } = await createOrder({
             userId: customer._id,
             productId: autoProduct._id,
@@ -554,9 +558,8 @@ describe('[6] createOrder -- AUTOMATIC executionType', () => {
             provider: null,
         });
 
-        // isAutomatic = executionType=AUTOMATIC AND provider!=null
-        // Without provider, falls back to PENDING
-        expect(order.status).toBe(ORDER_STATUS.PENDING);
+        // Actual automatic contract starts PROCESSING; failed provider resolution compensates safely.
+        expect(order.status).toBe(ORDER_STATUS.PROCESSING);
     });
 
     it('MANUAL product always stays PENDING regardless of provider', async () => {
@@ -582,7 +585,7 @@ describe('[6] createOrder -- AUTOMATIC executionType', () => {
             provider: null,
         });
 
-        expect(order.totalPrice).toBe(100);
+        expect(order.totalPrice).toBe('100');
 
         const freshCustomer = await User.findById(customer._id);
         expect(freshCustomer.walletBalance).toBe(900);

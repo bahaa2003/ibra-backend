@@ -15,6 +15,7 @@
 /** Actions performed on or by a User account. */
 const USER_ACTIONS = Object.freeze({
     REGISTERED: 'USER_REGISTERED',
+    MFA_SECURITY: 'USER_MFA_SECURITY',
     APPROVED: 'USER_APPROVED',
     REJECTED: 'USER_REJECTED',
     LOGIN_SUCCESS: 'USER_LOGIN_SUCCESS',
@@ -39,6 +40,7 @@ const ORDER_ACTIONS = Object.freeze({
 
 /** Actions on the Wallet / financial layer. */
 const WALLET_ACTIONS = Object.freeze({
+    RECORDED: 'WALLET_TRANSACTION_RECORDED',
     DEBIT: 'WALLET_DEBIT',
     CREDIT: 'WALLET_CREDIT',
 });

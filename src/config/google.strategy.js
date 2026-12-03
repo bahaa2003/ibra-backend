@@ -43,12 +43,12 @@ if (config.google.clientId && config.google.clientSecret) {
                     const email = (profile.emails?.[0]?.value ?? '').toLowerCase();
                     const name = profile.displayName || email.split('@')[0];
 
-                    if (!email) {
+                    if (!email || !(profile._json?.email_verified === true || profile.emails?.[0]?.verified === true)) {
                         return done(new Error('Google account has no accessible email address.'));
                     }
 
                     // ── 1. Try find by googleId ────────────────────────────────────
-                    let user = await User.findOne({ googleId });
+                    let user = await User.findOne({ googleId }).select('+sessionVersion');
 
                     if (user) {
                         return done(null, user);
@@ -58,11 +58,7 @@ if (config.google.clientId && config.google.clientSecret) {
                     user = await User.findOne({ email });
 
                     if (user) {
-                        // Link the Google profile to the existing account
-                        user.googleId = googleId;
-                        user.verified = true;   // email already confirmed via Google
-                        await user.save();
-                        return done(null, user);
+                        return done(new Error('Account already exists. Sign in using its existing method; explicit account linking is required.'));
                     }
 
                     // ── 3. Create brand-new user ───────────────────────────────────

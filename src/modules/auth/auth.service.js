@@ -19,6 +19,7 @@
 
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
+const tokens = require('../../shared/security/tokens');
 const config = require('../../config/config');
 const { User, ROLES, USER_STATUS } = require('../users/user.model');
 const { getHighestPercentageGroup } = require('../groups/group.service');
@@ -38,10 +39,8 @@ const { getProfileCompletionState, toSafeUserWithProfileCompletion } = require('
 // ─── Private Helpers ──────────────────────────────────────────────────────────
 
 /** Sign JWT for a user. */
-const signToken = (userId, role) =>
-    jwt.sign({ id: userId, role }, config.jwt.secret, {
-        expiresIn: config.jwt.expiresIn,
-    });
+const signToken = (user, proof) => tokens.sign(user, 'access', proof);
+const mfa = require('./mfa.service');
 
 /**
  * Generate a cryptographically random token and its SHA-256 hash.
@@ -67,19 +66,9 @@ const TWO_FACTOR_TTL_MINUTES = 10;
 const PROFILE_COMPLETION_TTL_MINUTES = 10;
 const TWO_FACTOR_TTL_MS = TWO_FACTOR_TTL_MINUTES * 60 * 1000;
 
-const signTwoFactorTempToken = (userId, role) =>
-    jwt.sign(
-        { id: userId, role, purpose: TWO_FACTOR_PURPOSE },
-        config.jwt.secret,
-        { expiresIn: `${TWO_FACTOR_TTL_MINUTES}m` }
-    );
+const signTwoFactorTempToken = (user) => tokens.sign(user, TWO_FACTOR_PURPOSE, `${TWO_FACTOR_TTL_MINUTES}m`);
 
-const signProfileCompletionToken = (userId) =>
-    jwt.sign(
-        { id: userId, purpose: PROFILE_COMPLETION_PURPOSE },
-        config.jwt.secret,
-        { expiresIn: `${PROFILE_COMPLETION_TTL_MINUTES}m` }
-    );
+const signProfileCompletionToken = (user) => tokens.sign(user, PROFILE_COMPLETION_PURPOSE, `${PROFILE_COMPLETION_TTL_MINUTES}m`);
 
 const hashSecret = (secret) =>
     crypto.createHash('sha256').update(String(secret || '')).digest('hex');
@@ -122,9 +111,10 @@ const clearTwoFactorChallenge = async (user) => {
 
 const issueTwoFactorChallenge = async (user) => {
     const otp = generateOtp();
-    const tempToken = signTwoFactorTempToken(user._id, user.role);
+    const tempToken = signTwoFactorTempToken(user);
     const expiresAt = new Date(Date.now() + TWO_FACTOR_TTL_MS);
 
+    user.twoFactorAttempts = 0;
     user.twoFactorOtp = hashSecret(otp);
     user.twoFactorOtpExpires = expiresAt;
     user.twoFactorTempToken = hashSecret(tempToken);
@@ -151,21 +141,22 @@ const issueTwoFactorChallenge = async (user) => {
     };
 };
 
-const verifyTwoFactorChallenge = (user, { otp, tempToken }) => {
+const verifyTwoFactorChallenge = async (user, { otp, tempToken }, enable = false) => {
     if (!tempToken) {
         throw new AuthenticationError('Two-factor verification token is required.');
     }
 
     let decoded;
     try {
-        decoded = jwt.verify(tempToken, config.jwt.secret);
+        decoded = tokens.verify(tempToken);
     } catch {
         throw new AuthenticationError('Two-factor verification has expired. Please log in again.');
     }
 
     if (
         decoded.purpose !== TWO_FACTOR_PURPOSE ||
-        String(decoded.id) !== String(user._id)
+        String(decoded.id) !== String(user._id) ||
+        decoded.sessionVersion !== (user.sessionVersion || '0')
     ) {
         throw new AuthenticationError('Invalid two-factor verification token.');
     }
@@ -187,9 +178,25 @@ const verifyTwoFactorChallenge = (user, { otp, tempToken }) => {
         throw new AuthenticationError('Invalid two-factor verification token.');
     }
 
+    // Increment BEFORE checking the OTP; the database arbitrates concurrent attempts.
+    const attempted = await User.findOneAndUpdate({ _id: user._id,
+        twoFactorTempToken: hashSecret(tempToken), twoFactorTempTokenExpires: { $gt: new Date() },
+        $or: [{ twoFactorAttempts: { $lt: 5 } }, { twoFactorAttempts: { $exists: false } }],
+    }, { $inc: { twoFactorAttempts: 1 } }, { new: true });
+    if (!attempted) throw new AuthenticationError('Two-factor challenge expired or attempt limit reached.');
     if (!timingSafeCompareHex(user.twoFactorOtp, hashSecret(otp))) {
         throw new BusinessRuleError('Invalid two-factor code.', 'INVALID_OTP');
     }
+    const consumed = await User.findOneAndUpdate({ _id: user._id,
+        twoFactorTempToken: hashSecret(tempToken), twoFactorOtp: hashSecret(otp),
+        twoFactorOtpExpires: { $gt: new Date() }, sessionVersion: user.sessionVersion || '0',
+    }, { $set: { twoFactorOtp: null, twoFactorTempToken: null,
+        twoFactorOtpExpires: null, twoFactorTempTokenExpires: null,
+        ...(enable ? { isTwoFactorEnabled: true } : {}),
+    } }, { new: true }).select('+sessionVersion');
+    if (!consumed) throw new AuthenticationError('Two-factor challenge already used or expired.');
+    user.sessionVersion = consumed.sessionVersion;
+    if (enable) user.isTwoFactorEnabled = true;
 };
 
 // ─── register ─────────────────────────────────────────────────────────────────
@@ -304,10 +311,23 @@ const register = async ({ name, email, password, currency, country, phone, usern
  *   4. Password must match
  */
 const login = async ({ email, password }) => {
-    const user = await User.findOne({ email: email.toLowerCase() })
-        .select('+password +verified +twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires');
+    const user = await User.findOne({ email: email.toLowerCase(), deletedAt:null })
+        .select('+password +verified +twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires +sessionVersion');
 
     if (!user) {
+        throw new AuthenticationError('Invalid email or password.');
+    }
+
+    // ── Gate 3: Password match ────────────────────────────────────────────────
+    // Google OAuth users have no password — block password login for them
+    if (!user.password) {
+        throw new AuthenticationError(
+            'Invalid email or password.'
+        );
+    }
+
+    const isMatch = await user.comparePassword(password);
+    if (!isMatch) {
         throw new AuthenticationError('Invalid email or password.');
     }
 
@@ -350,19 +370,8 @@ const login = async ({ email, password }) => {
         );
     }
 
-    // ── Gate 3: Password match ────────────────────────────────────────────────
-    // Google OAuth users have no password — block password login for them
-    if (!user.password) {
-        throw new AuthenticationError(
-            'This account uses Google Sign-In. Please log in with Google.'
-        );
-    }
-
-    const isMatch = await user.comparePassword(password);
-    if (!isMatch) {
-        throw new AuthenticationError('Invalid email or password.');
-    }
-
+    const authenticatorResult = await mfa.login(user);
+    if (authenticatorResult) return authenticatorResult;
     if (user.isTwoFactorEnabled) {
         const challenge = await issueTwoFactorChallenge(user);
         return {
@@ -375,7 +384,7 @@ const login = async ({ email, password }) => {
         };
     }
 
-    const token = signToken(user._id, user.role);
+    const token = signToken(user);
 
     createAuditLog({
         actorId: user._id,
@@ -476,11 +485,17 @@ const resendVerification = async (email) => {
  * @param {Object} user  — User document from Passport strategy
  * @returns {{ token: string, user: Object, message?: string }}
  */
-const loginWithGoogle = (user) => {
+const loginWithGoogle = async (user) => {
     if (user.status === USER_STATUS.REJECTED) {
         throw new AuthenticationError(
             'Your account was rejected by an administrator. Please contact support.'
         );
+    }
+
+    const authenticatorResult = await mfa.login(user);
+    if (authenticatorResult) return authenticatorResult;
+    if (user.isTwoFactorEnabled) {
+        return { requires2FA: true, ...(await issueTwoFactorChallenge(user)) };
     }
 
     const completion = getProfileCompletionState(user);
@@ -488,7 +503,7 @@ const loginWithGoogle = (user) => {
         return {
             profileCompletionRequired: true,
             missingProfileFields: completion.missingProfileFields,
-            completionToken: signProfileCompletionToken(user._id),
+            completionToken: signProfileCompletionToken(user),
             user: toSafeUserWithProfileCompletion(user),
         };
     }
@@ -503,7 +518,7 @@ const loginWithGoogle = (user) => {
         };
     }
 
-    const token = signToken(user._id, user.role);
+    const token = signToken(user);
 
     createAuditLog({
         actorId: user._id,
@@ -520,7 +535,7 @@ const loginWithGoogle = (user) => {
 const completeGoogleProfile = async ({ completionToken, phone }) => {
     let decoded;
     try {
-        decoded = jwt.verify(completionToken, config.jwt.secret);
+        decoded = tokens.verify(completionToken);
     } catch {
         throw new AuthenticationError('Profile completion session has expired. Please sign in with Google again.');
     }
@@ -529,8 +544,9 @@ const completeGoogleProfile = async ({ completionToken, phone }) => {
         throw new AuthenticationError('Invalid profile completion token.');
     }
 
-    const user = await User.findById(decoded.id);
+    const user = await User.findById(decoded.id).select('+sessionVersion');
     if (!user) throw new NotFoundError('User');
+    if (user.deletedAt || decoded.sessionVersion !== (user.sessionVersion || '0')) throw new AuthenticationError('Profile completion session revoked.');
     if (user.role !== ROLES.CUSTOMER) {
         throw new AuthenticationError('Profile completion is not required for this account.');
     }
@@ -546,26 +562,23 @@ const completeGoogleProfile = async ({ completionToken, phone }) => {
         return { token: null, user: safeUser, status: user.status };
     }
 
-    return { token: signToken(user._id, user.role), user: safeUser, status: user.status };
+    return loginWithGoogle(user);
 };
 
 const generate2FASecret = async (userId) => {
     const user = await User.findById(userId)
-        .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires');
+        .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires +twoFactorAttempts +sessionVersion');
     if (!user) throw new NotFoundError('User');
 
     return issueTwoFactorChallenge(user);
 };
 
-const enable2FA = async ({ userId, otp, tempToken, requestId }) => {
+const enable2FA = async ({ userId, otp, tempToken, requestId, sessionAuth }) => {
     const user = await User.findById(userId)
-        .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires');
+        .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires +twoFactorAttempts +sessionVersion');
     if (!user) throw new NotFoundError('User');
 
-    verifyTwoFactorChallenge(user, { otp, tempToken: tempToken || requestId });
-
-    user.isTwoFactorEnabled = true;
-    await clearTwoFactorChallenge(user);
+    await verifyTwoFactorChallenge(user, { otp, tempToken: tempToken || requestId }, true);
 
     createAuditLog({
         actorId: user._id,
@@ -576,12 +589,12 @@ const enable2FA = async ({ userId, otp, tempToken, requestId }) => {
         metadata: { email: user.email },
     });
 
-    return { user: toSafeUserWithProfileCompletion(user), twoFactorEnabled: true };
+    return { user: toSafeUserWithProfileCompletion(user), twoFactorEnabled: true, ...(sessionAuth ? {token:signToken(user,{mfaVerified:true,mfaAt:user.totpEnabled?sessionAuth.mfaAt:undefined,sessionStartedAt:sessionAuth.sessionStartedAt,absoluteExp:sessionAuth.sessionExpiresAt})} : {}) };
 };
 
-const disable2FA = async ({ userId, currentPassword }) => {
+const disable2FA = async ({ userId, currentPassword, sessionAuth }) => {
     const user = await User.findById(userId)
-        .select('+password +twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires');
+        .select('+password +twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires +sessionVersion');
     if (!user) throw new NotFoundError('User');
 
     if (!user.password) {
@@ -593,6 +606,7 @@ const disable2FA = async ({ userId, currentPassword }) => {
         throw new AuthenticationError('Current password is incorrect.');
     }
 
+    if (tokens.privileged(user) || user.totpEnabled) throw new BusinessRuleError('Use authenticator-verified security settings.', 'MFA_REQUIRED');
     user.isTwoFactorEnabled = false;
     await clearTwoFactorChallenge(user);
 
@@ -605,7 +619,7 @@ const disable2FA = async ({ userId, currentPassword }) => {
         metadata: { email: user.email },
     });
 
-    return { user: toSafeUserWithProfileCompletion(user), twoFactorEnabled: false };
+    return { user: toSafeUserWithProfileCompletion(user), twoFactorEnabled: false, ...(sessionAuth ? {token:signToken(user,{sessionStartedAt:sessionAuth.sessionStartedAt,absoluteExp:sessionAuth.sessionExpiresAt})} : {}) };
 };
 
 const verify2FA = async ({ otp, tempToken, requestId }) => {
@@ -616,7 +630,7 @@ const verify2FA = async ({ otp, tempToken, requestId }) => {
 
     let decoded;
     try {
-        decoded = jwt.verify(tokenToVerify, config.jwt.secret);
+        decoded = tokens.verify(tokenToVerify);
     } catch {
         throw new AuthenticationError('Two-factor verification has expired. Please log in again.');
     }
@@ -626,17 +640,17 @@ const verify2FA = async ({ otp, tempToken, requestId }) => {
     }
 
     const user = await User.findById(decoded.id)
-        .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires');
+        .select('+twoFactorOtp +twoFactorOtpExpires +twoFactorTempToken +twoFactorTempTokenExpires +twoFactorAttempts +sessionVersion');
     if (!user) throw new NotFoundError('User');
 
     if (user.status !== USER_STATUS.ACTIVE) {
         throw new AuthenticationError('Your account is not active. Contact an administrator.');
     }
 
-    verifyTwoFactorChallenge(user, { otp, tempToken: tokenToVerify });
-    await clearTwoFactorChallenge(user);
+    if (tokens.privileged(user) || user.totpEnabled) throw new AuthenticationError('Authenticator verification required.');
+    await verifyTwoFactorChallenge(user, { otp, tempToken: tokenToVerify });
 
-    const token = signToken(user._id, user.role);
+    const token = signToken(user, {mfaVerified:true,sessionStartedAt:decoded.sessionStartedAt,absoluteExp:decoded.sessionExpiresAt});
 
     createAuditLog({
         actorId: user._id,

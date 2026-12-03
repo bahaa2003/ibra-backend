@@ -29,7 +29,13 @@ router.get('/me', userController.getMyProfile);
  * @desc   Update own profile (name, email, phone, username, password)
  * @access Any authenticated user
  */
-router.patch('/me', userController.updateMyProfile);
+router.patch('/me', [
+    require('express-validator').body('name').optional().isString().trim().isLength({ min: 2, max: 100 }),
+    require('express-validator').body('email').optional().isString().isEmail(),
+    require('express-validator').body('password').optional().isString().isLength({ min: 8, max: 72 }),
+    require('express-validator').body('currentPassword').optional().isString().isLength({ max: 128 }),
+    require('express-validator').body('username').optional().isString().isLength({ max: 100 }),
+], validate, userController.updateMyProfile);
 
 /**
  * @route PATCH /api/users/me/phone

@@ -150,6 +150,7 @@ depositRequestSchema.index({ status: 1, createdAt: 1 });
 /**
  * Customer: list their own deposit history.
  */
+depositRequestSchema.index({ userId:1 },{name:'one_pending_deposit_per_user',unique:true,partialFilterExpression:{status:'PENDING'}});
 depositRequestSchema.index({ userId: 1, createdAt: -1 });
 
 // ─── Virtuals ─────────────────────────────────────────────────────────────────

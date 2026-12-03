@@ -30,6 +30,7 @@ const auditLogSchema = new mongoose.Schema(
          * For automated/system events use a well-known SYSTEM ObjectId
          * or pass a sentinel value — the service layer handles this.
          */
+        correlationId: { type:String, default:null, index:true },
         actorId: {
             type: mongoose.Schema.Types.ObjectId,
             required: [true, 'actorId is required'],

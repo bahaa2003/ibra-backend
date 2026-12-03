@@ -48,9 +48,7 @@ const connectTestDB = async () => {
      */
     await Promise.all(
         Object.values(mongoose.models).map((model) =>
-            model.syncIndexes().catch(() => {
-                /* ignore individual index errors in test env */
-            })
+            model.syncIndexes()
         )
     );
 };
@@ -144,11 +142,14 @@ const createAdmin = async (overrides = {}) => {
         const g = await createGroup({ name: `AdminGroup-${Date.now()}`, percentage: 0 });
         groupId = g._id;
     }
+    const id=new mongoose.Types.ObjectId();
     return User.create({
+        _id:id, totpSecret:require('../shared/security/totp').encrypt(require('../shared/security/totp').generate(),id),
         name: 'Test Admin',
         email: `admin-${Date.now()}-${Math.random().toString(36).slice(2)}@test.com`,
         password: 'AdminPass@1',
         role: ROLES.ADMIN,
+        totpEnabled: true,
         status: USER_STATUS.ACTIVE,
         verified: true,
         groupId,

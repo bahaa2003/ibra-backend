@@ -12,7 +12,10 @@ const syncProvidersJob = require('./modules/providers/syncProvidersJob');
 const startServer = async () => {
     try {
         // 1. Connect to MongoDB first
+        require('./shared/security/totp').keyring();
         await connectDB();
+        const notificationTimer = setInterval(() => require('./modules/auth/mfa.service').deliverNotifications().catch(() => console.error('MFA notification delivery pending')), 60000);
+        notificationTimer.unref();
 
         // 2. Then start listening
         const server = app.listen(config.port, () => {
@@ -35,6 +38,7 @@ const startServer = async () => {
             console.log(`\n⚠️  Received ${signal}. Shutting down gracefully...`);
 
             // Stop both cron jobs before closing HTTP
+            clearInterval(notificationTimer);
             fulfillmentJob.stop();
             syncProvidersJob.stop();
 

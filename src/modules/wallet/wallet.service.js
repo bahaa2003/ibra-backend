@@ -1,5 +1,6 @@
 'use strict';
 
+const transact = require('../../shared/security/transaction');
 const { User, USER_STATUS } = require('../users/user.model');
 const { WalletTransaction, TRANSACTION_TYPES } = require('./walletTransaction.model');
 const { NotFoundError, BusinessRuleError, InsufficientFundsError } = require('../../shared/errors/AppError');
@@ -14,6 +15,8 @@ const { NotFoundError, BusinessRuleError, InsufficientFundsError } = require('..
  *
  * @private
  */
+const creditStage = { $set:{ creditUsed:{ $min:[{ $ifNull:['$creditLimit',0] },{ $max:[0,{ $multiply:[-1,'$walletBalance'] }] }] } } };
+
 const _createTransactionRecord = async ({
     userId,
     type,
@@ -24,7 +27,10 @@ const _createTransactionRecord = async ({
     description,
     session,
 }) => {
+    const account = await User.findById(userId).select('currency').session(session || null);
+    const executionCurrency = account?.currency || 'USD';
     const doc = {
+        executionCurrency,
         userId,
         type,
         amount,
@@ -37,6 +43,12 @@ const _createTransactionRecord = async ({
 
     if (session) {
         const [txn] = await WalletTransaction.create([doc], { session });
+        await require('../audit/audit.service').writeAuditLog({
+            actorId:'000000000000000000000001',actorRole:'SYSTEM',
+            action:require('../audit/audit.constants').WALLET_ACTIONS.RECORDED,
+            entityType:'WALLET',entityId:userId,
+            metadata:{transactionId:txn._id,reference,type,amount,balanceBefore,balanceAfter,executionCurrency},session,
+        });
         return txn;
     }
     return WalletTransaction.create(doc);
@@ -70,11 +82,12 @@ const _createTransactionRecord = async ({
  * @returns {{ walletDeducted: number, creditUsedAmount: number, transaction: WalletTransaction }}
  */
 const debitWalletAtomic = async ({ userId, amount, reference = null, description = '', session }) => {
-    if (amount <= 0) {
+    if (!Number.isFinite(amount) || amount <= 0) {
         throw new BusinessRuleError('Debit amount must be greater than zero.', 'INVALID_AMOUNT');
     }
 
-    const opts = session ? { new: false, session } : { new: false };
+    if (!session) return transact((session) => debitWalletAtomic({ userId, amount, reference, description, session }));
+    const opts = { new: false, session };
 
     // ── Atomic CAS: matches when user is ACTIVE and (walletBalance + creditLimit) >= amount ──
     const oldUser = await User.findOneAndUpdate(
@@ -88,7 +101,7 @@ const debitWalletAtomic = async ({ userId, amount, reference = null, description
                 ],
             },
         },
-        [{ $set: { walletBalance: { $subtract: ['$walletBalance', amount] } } }],
+        [{ $set: { walletBalance: { $round:[{ $subtract:['$walletBalance',amount] },2] } } },creditStage],
         opts
     );
 
@@ -146,10 +159,11 @@ const debitWalletAtomic = async ({ userId, amount, reference = null, description
  * @returns {{ transaction: WalletTransaction }}
  */
 const forcedDebitWallet = async ({ userId, amount, reference = null, description = '', session }) => {
-    if (amount <= 0) {
+    if (!Number.isFinite(amount) || amount <= 0) {
         throw new BusinessRuleError('Debit amount must be greater than zero.', 'INVALID_AMOUNT');
     }
 
+    if (!session) return transact((session) => forcedDebitWallet({ userId, amount, reference, description, session }));
     const user = session
         ? await User.findById(userId).session(session)
         : await User.findById(userId);
@@ -160,7 +174,7 @@ const forcedDebitWallet = async ({ userId, amount, reference = null, description
 
     // $inc is unconditional — works even when balance is already negative
     const updateOpts = session ? { session } : {};
-    await User.updateOne({ _id: userId }, { $inc: { walletBalance: -amount } }, updateOpts);
+    await User.updateOne({ _id: userId }, [{ $set:{walletBalance:{$round:[{$subtract:['$walletBalance',amount]},2]}} },creditStage], updateOpts);
 
     const transaction = await _createTransactionRecord({
         userId,
@@ -192,8 +206,9 @@ const refundWalletAtomic = async ({
     description = '',
     session,
 }) => {
-    const totalRefund = parseFloat((walletDeducted + creditUsedAmount).toFixed(2));
-    if (totalRefund <= 0) {
+    if (!session) return transact((session) => refundWalletAtomic({ userId, walletDeducted, creditUsedAmount, reference, description, session }));
+    const totalRefund = Number(walletDeducted);
+    if (!Number.isFinite(totalRefund) || totalRefund <= 0 || !Number.isFinite(creditUsedAmount) || creditUsedAmount < 0) {
         throw new BusinessRuleError('Refund amount must be greater than zero.', 'INVALID_AMOUNT');
     }
 
@@ -204,12 +219,13 @@ const refundWalletAtomic = async ({
         [
             {
                 $set: {
-                    walletBalance: { $add: ['$walletBalance', walletDeducted] },
+                    walletBalance: { $round:[{ $add:['$walletBalance',walletDeducted] },2] },
                     creditUsed: {
                         $max: [0, { $subtract: ['$creditUsed', creditUsedAmount] }],
                     },
                 },
             },
+            creditStage,
         ],
         opts
     );
@@ -241,7 +257,8 @@ const refundWalletAtomic = async ({
  * Session is optional — works on standalone MongoDB instances.
  */
 const creditWalletDirect = async ({ userId, amount, reference = null, description = '', session }) => {
-    if (amount <= 0) {
+    if (!session) return transact((session) => creditWalletDirect({ userId, amount, reference, description, session }));
+    if (!Number.isFinite(amount) || amount <= 0) {
         throw new BusinessRuleError('Credit amount must be greater than zero.', 'INVALID_AMOUNT');
     }
 
@@ -249,7 +266,7 @@ const creditWalletDirect = async ({ userId, amount, reference = null, descriptio
 
     const oldUser = await User.findOneAndUpdate(
         { _id: userId },
-        [{ $set: { walletBalance: { $add: ['$walletBalance', amount] } } }],
+        [{ $set: { walletBalance: { $round:[{ $add:['$walletBalance',amount] },2] } } },creditStage],
         opts
     );
 

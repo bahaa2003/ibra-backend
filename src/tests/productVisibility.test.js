@@ -38,7 +38,7 @@ const request = (path, { method = 'GET', token, body } = {}) => new Promise((res
     req.end();
 });
 
-const tokenFor = (user) => jwt.sign({ id: user._id, role: user.role }, config.jwt.secret, { expiresIn: '10m' });
+const tokenFor = (user) => require('../shared/security/tokens').sign(user, 'access', {mfaVerified:require('../shared/security/tokens').requiresMfa(user)});
 
 beforeAll(async () => {
     await connectTestDB();

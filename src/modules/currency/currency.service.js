@@ -100,9 +100,14 @@ const getCurrencyByCode = async (code) => {
  * @param {string}  [updates.adminId]               - admin ObjectId (required if applyDebtAdjustment)
  * @returns {Promise<{ currency: Currency, debtAdjustment: Object|null }>}
  */
-const updateCurrencyRate = async (code, updates) => {
+const updateCurrencyRate = async (code, updates, session=null) => {
+    if (updates.applyDebtAdjustment && !session) {
+        const result=await require('../../shared/security/transaction')(session=>updateCurrencyRate(code,updates,session));
+        invalidateCurrencyCache(String(code).toUpperCase());
+        return result;
+    }
     const upper = (code ?? '').toUpperCase().trim();
-    const doc = await Currency.findOne({ code: upper });
+    const doc = await Currency.findOne({ code: upper }).session(session);
     if (!doc) throw new NotFoundError(`Currency '${upper}'`);
 
     const { platformRate, markupPercentage, name, symbol, applyDebtAdjustment, adminId } = updates;
@@ -142,7 +147,7 @@ const updateCurrencyRate = async (code, updates) => {
     if (symbol !== undefined) doc.symbol = symbol;
 
     doc.lastUpdatedAt = new Date();
-    await doc.save();
+    await doc.save({session});
 
     invalidateCurrencyCache(upper);
 
@@ -169,20 +174,20 @@ const updateCurrencyRate = async (code, updates) => {
                 // Rate went UP → debts grow (more negative)
                 debtAdjustmentResult = await adjustNegativeBalancesForInflation(
                     parseFloat(percentageChange.toFixed(4)),
-                    adminId,
-                    upper
+                    {actorId:adminId,actorRole:'ADMIN',idempotencyKey:updates.idempotencyKey || ('currency-rate:'+doc._id+':'+oldRateNum+':'+newRate)},
+                    upper,session
                 );
             } else {
                 // Rate went DOWN → debts shrink (less negative) — relief
                 debtAdjustmentResult = await adjustNegativeBalancesForDeflation(
                     parseFloat(percentageChange.toFixed(4)),
-                    adminId,
-                    upper
+                    {actorId:adminId,actorRole:'ADMIN',idempotencyKey:updates.idempotencyKey || ('currency-rate:'+doc._id+':'+oldRateNum+':'+newRate)},
+                    upper,session
                 );
             }
         } catch (err) {
             console.error(`[CurrencyService] Debt adjustment FAILED for ${upper}:`, err.message);
-            debtAdjustmentResult = { error: err.message, usersAdjusted: 0 };
+            throw err;
         }
     }
 

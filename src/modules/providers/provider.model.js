@@ -1,6 +1,8 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const { encryptCredential, decryptCredential } = require('./providerCredentialCrypto');
+const { trustedDestination } = require('../../shared/security/supplierHttp');
 
 /**
  * Provider — an external data source that supplies raw product inventory.
@@ -109,12 +111,22 @@ const providerSchema = new mongoose.Schema(
  * Always use this in adapters instead of reading either field directly.
  */
 providerSchema.virtual('effectiveToken').get(function () {
-    return this.apiToken || this.apiKey || null;
+    return decryptCredential(this.apiToken || this.apiKey || null, this.baseUrl);
 });
 
 // ─── Pre-save: auto-generate slug ───────────────────────────────────────────────
 
 providerSchema.pre('save', function (next) {
+    try {
+        if (this.isModified('baseUrl') && !this.isNew && !this.isModified('apiToken') && !this.isModified('apiKey')) {
+            throw new Error('Changing provider destination requires replacement credentials.');
+        }
+        if (process.env.NODE_ENV !== 'test') trustedDestination(this.baseUrl);
+        for (const field of ['apiToken', 'apiKey']) {
+            if (this.isModified(field) && this[field]) this[field] = encryptCredential(this[field], this.baseUrl);
+        }
+    } catch (error) { return next(error); }
+
     if (!this.slug && this.name) {
         this.slug = this.name
             .toLowerCase()
@@ -124,6 +136,25 @@ providerSchema.pre('save', function (next) {
     next();
 });
 
+const redact = (_doc, object) => {
+    object.hasCredentials = Boolean(object.apiToken || object.apiKey);
+    delete object.apiToken; delete object.apiKey; delete object.effectiveToken;
+    return object;
+};
+providerSchema.set('toJSON', { transform: redact });
+providerSchema.set('toObject', { transform: redact });
+for (const operation of ['find', 'findOne']) providerSchema.post(operation, function (result) {
+    if (!this.mongooseOptions().lean) return;
+    for (const row of Array.isArray(result) ? result : [result]) if (row) redact(null, row);
+});
+// Query credential writes bypass encryption hooks: require document.save instead.
+for (const operation of ['findOneAndUpdate', 'updateOne', 'updateMany', 'replaceOne']) providerSchema.pre(operation, function (next) {
+    const update = this.getUpdate();
+    if (Array.isArray(update) || ['apiToken', 'apiKey', 'baseUrl'].some((key) => Object.hasOwn(update || {}, key) || Object.hasOwn(update?.$set || {}, key) || Object.hasOwn(update?.$unset || {}, key))) {
+        return next(new Error('Provider credential/destination writes require document.save.'));
+    }
+    next();
+});
 // ─── Indexes ──────────────────────────────────────────────────────────────────
 
 providerSchema.index({ isActive: 1 });

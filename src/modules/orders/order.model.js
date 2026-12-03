@@ -39,11 +39,7 @@ const orderSchema = new mongoose.Schema(
          * Auto-assigned via Counter collection at creation time.
          * Starts at 10000 and increments by 1.
          */
-        orderNumber: {
-            type: Number,
-            unique: true,
-            index: true,
-        },
+        orderNumber: { type:Number },
 
         productId: {
             type: mongoose.Schema.Types.ObjectId,
@@ -211,6 +207,7 @@ const orderSchema = new mongoose.Schema(
 
         // ── Idempotency ──────────────────────────────────────────────────────
 
+        requestFingerprint: { type:String, default:null },
         idempotencyKey: {
             type: String,
             trim: true,
@@ -298,6 +295,12 @@ const orderSchema = new mongoose.Schema(
          * Set to true BEFORE the wallet credit is applied.
          * If already true, a second refund attempt is rejected immediately.
          */
+        refundCurrency: {type:String,default:null},
+        refundUsdAmount: {type:String,default:null},
+        refundRateSnapshot: {type:String,default:null},
+        refundedAmount: { type: Number, default: 0 },
+        dispatchStartedAt: { type: Date, default: null },
+
         refunded: {
             type: Boolean,
             default: false,
@@ -365,6 +368,7 @@ const orderSchema = new mongoose.Schema(
 
 // ─── Indexes ──────────────────────────────────────────────────────────────────
 
+orderSchema.index({ orderNumber:1 }, {name:'orderNumber_unique_v2',unique:true,partialFilterExpression:{orderNumber:{$type:'number'}}});
 orderSchema.index({ userId: 1, createdAt: -1 });
 orderSchema.index({ status: 1 });
 orderSchema.index({ groupIdSnapshot: 1 });
@@ -372,7 +376,7 @@ orderSchema.index({ groupIdSnapshot: 1 });
 /** Idempotency enforcement — sparse because not all orders carry a key. */
 orderSchema.index(
     { userId: 1, idempotencyKey: 1 },
-    { unique: true, sparse: true, name: 'unique_user_idempotency_key' }
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type:'string' } }, name: 'unique_user_idempotency_key_v2' }
 );
 
 /**

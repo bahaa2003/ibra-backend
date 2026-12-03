@@ -40,11 +40,9 @@ const IMAGE_MIME_TYPES = new Set([
     'image/png',
     'image/webp',
     'image/gif',
-    'image/svg+xml',
-    'image/bmp',
 ]);
 
-const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg', '.bmp']);
+const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 
 /** Deposits also accept PDFs */
 const DEPOSIT_MIME_TYPES = new Set([...IMAGE_MIME_TYPES, 'application/pdf']);
@@ -87,8 +85,8 @@ const createUpload = (category) => {
 
         if (!mimeOk || !extOk) {
             const accepted = isDeposit
-                ? 'JPG, JPEG, PNG, WebP, GIF, SVG, BMP, and PDF'
-                : 'JPG, JPEG, PNG, WebP, GIF, SVG, and BMP';
+                ? 'JPG, JPEG, PNG, WebP, GIF, and PDF'
+                : 'JPG, JPEG, PNG, WebP, and GIF';
             return cb(
                 new BusinessRuleError(
                     `Only ${accepted} files are accepted.`,
@@ -99,7 +97,7 @@ const createUpload = (category) => {
         cb(null, true);
     };
 
-    return multer({
+    const uploader = multer({
         storage,
         fileFilter,
         limits: {
@@ -107,6 +105,12 @@ const createUpload = (category) => {
             files: 1,
         },
     });
+    const single = uploader.single.bind(uploader);
+    uploader.single = (field) => (req, res, next) => single(field)(req, res, async error => {
+        if (error || !req.file) return next(error);
+        try { await require('../security/uploadContent')(req.file); next(); } catch (err) { next(err); }
+    });
+    return uploader;
 };
 
 // ── Exports ───────────────────────────────────────────────────────────────────

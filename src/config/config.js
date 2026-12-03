@@ -14,7 +14,7 @@ const config = {
 
     jwt: {
         secret: process.env.JWT_SECRET,
-        expiresIn: process.env.JWT_EXPIRES_IN || '7d',
+        expiresIn: '24h',
     },
 
     bcrypt: {
@@ -60,4 +60,7 @@ if (missing.length > 0) {
     throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
 }
 
+if (config.env === 'production' && (!config.jwt.secret || Buffer.byteLength(config.jwt.secret) < 32 || /change.?me|example|your.?secret|test.?jwt/i.test(config.jwt.secret))) {
+    throw new Error('Production requires a strong independent JWT_SECRET of at least 32 bytes.');
+}
 module.exports = config;

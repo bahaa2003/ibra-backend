@@ -35,9 +35,13 @@
  * The adapter NEVER throws for placeOrder() — all failures return { success: false }.
  */
 
-const axios = require('axios');
+const axios = require('../../..//shared/security/supplierHttp');
 const { BaseProviderAdapter } = require('./base.adapter');
 
+const canonicalStatus = value => {
+    const mapped=require('../statusMapper').toInternalStatus(value);
+    return mapped==='COMPLETED'?'Completed':mapped==='PARTIAL'?'Partial':['FAILED','CANCELED'].includes(mapped)?'Cancelled':'Pending';
+};
 const DEFAULT_TIMEOUT_MS = 180_000;
 
 // ─── HTTP client factory ──────────────────────────────────────────────────────
@@ -187,6 +191,7 @@ class TorosfonAdapter extends BaseProviderAdapter {
                 null;
 
             if (!providerOrderId) {
+                throw new Error('Supplier outcome uncertain: missing order identifier');
                 return {
                     success: false,
                     providerOrderId: null,
@@ -205,19 +210,13 @@ class TorosfonAdapter extends BaseProviderAdapter {
             return {
                 success: true,
                 providerOrderId: parseInt(String(providerOrderId), 10),
-                providerStatus,
+                providerStatus:canonicalStatus(providerStatus),
                 rawResponse: data,
                 errorMessage: null,
             };
 
         } catch (err) {
-            return {
-                success: false,
-                providerOrderId: null,
-                providerStatus: 'Cancelled',
-                rawResponse: err.providerBody ?? { message: err.message },
-                errorMessage: err.message,
-            };
+            throw err; // Transport failure cannot establish supplier rejection.
         }
     }
 
@@ -256,7 +255,7 @@ class TorosfonAdapter extends BaseProviderAdapter {
 
         return {
             providerOrderId: parseInt(String(resolvedOrderId), 10),
-            providerStatus,
+            providerStatus:canonicalStatus(providerStatus),
             unifiedStatus: this.toUnifiedStatus(providerStatus),
             rawResponse: data,
         };
@@ -284,9 +283,10 @@ class TorosfonAdapter extends BaseProviderAdapter {
         });
 
         // Normalise object-map → array
-        return Object.entries(data).map(([id, item]) => ({
+        const rows=data.orders ?? data.data ?? data;
+        return (Array.isArray(rows)?rows.map(item=>[item.order_id ?? item.id,item]):Object.entries(rows)).map(([id, item]) => ({
             providerOrderId: parseInt(id, 10),
-            providerStatus: item.status ?? 'Pending',
+            providerStatus: canonicalStatus(item.status),
             rawResponse: item,
         }));
     }

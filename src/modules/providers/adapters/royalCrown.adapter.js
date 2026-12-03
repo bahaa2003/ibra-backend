@@ -42,7 +42,7 @@
  *   Cancelled  → 'Cancelled'
  */
 
-const axios = require('axios');
+const axios = require('../../..//shared/security/supplierHttp');
 const { BaseProviderAdapter } = require('./base.adapter');
 
 const DEFAULT_TIMEOUT_MS = 180_000;
@@ -228,6 +228,7 @@ class RoyalCrownAdapter extends BaseProviderAdapter {
                 null;
 
             if (!providerOrderId) {
+                throw new Error('Supplier outcome uncertain: missing order identifier');
                 // HTTP 200 + success: true but no order ID → logical failure
                 return {
                     success: false,
@@ -253,13 +254,7 @@ class RoyalCrownAdapter extends BaseProviderAdapter {
             };
 
         } catch (err) {
-            return {
-                success: false,
-                providerOrderId: null,
-                providerStatus: 'Cancelled',
-                rawResponse: err.providerBody ?? { message: err.message },
-                errorMessage: err.message,
-            };
+            throw err; // Transport failure cannot establish supplier rejection.
         }
     }
 

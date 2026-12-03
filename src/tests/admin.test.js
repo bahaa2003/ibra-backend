@@ -262,8 +262,8 @@ describe('[2] Admin Wallet Service', () => {
     it('getWallet returns user with balance fields', async () => {
         const { customer } = await setup();
         const wallet = await adminWalletService.getWallet(customer._id);
-        expect(wallet.walletBalance).toBeDefined();
-        expect(wallet.creditLimit).toBeDefined();
+        expect(wallet.user.walletBalance).toBeDefined();
+        expect(wallet.user.creditLimit).toBeDefined();
     });
 
     it('getTransactionHistory returns paginated transactions', async () => {
@@ -323,11 +323,10 @@ describe('[3] Admin Settings Service', () => {
         expect(fresh.value).toBe(true);
     });
 
-    it('updateSetting throws NOT_FOUND for unknown key', async () => {
+    it('updateSetting creates an unknown key and records the actor', async () => {
         const { admin } = await setup();
-        await expect(
-            adminSettingService.updateSetting('unknownSetting', 999, admin._id)
-        ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        const created=await adminSettingService.updateSetting('unknownSetting',999,admin._id);
+        expect(created.key).toBe('unknownSetting');expect(created.value).toBe(999);expect(String(created.updatedBy)).toBe(String(admin._id));
     });
 
     it('seedDefaultSettings is idempotent — re-seeding does NOT overwrite admin changes', async () => {

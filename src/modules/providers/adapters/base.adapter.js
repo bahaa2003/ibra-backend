@@ -181,10 +181,10 @@ class BaseProviderAdapter {
      * @returns {string|null}
      */
     _resolveToken() {
-        return this.provider.apiToken
-            || this.provider.apiKey
-            || this.provider.effectiveToken
-            || null;
+        if (this.provider instanceof require('mongoose').Document) return this.provider.effectiveToken;
+        const value = this.provider.apiToken || this.provider.apiKey || null;
+        if (value && value.startsWith('enc:')) return require('../providerCredentialCrypto').decryptCredential(value, this.provider.baseUrl);
+        return value; // Environment/injected adapters may receive ephemeral credentials, never persisted here.
     }
 
     /**

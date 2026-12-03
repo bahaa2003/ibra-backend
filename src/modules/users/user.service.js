@@ -238,9 +238,14 @@ const getMyProfile = async (userId) => {
  * Customer: Update own profile (self-service).
  * Only allows safe fields: name, email, phone, username, password.
  */
-const updateMyProfile = async (userId, { name, email, phone, username, password }) => {
-    const user = await User.findById(userId);
+const updateMyProfile = async (userId, { name, email, phone, username, password, currentPassword }) => {
+    const user = await User.findById(userId).select('+password');
     if (!user) throw new NotFoundError('User');
+    if (password || (email !== undefined && email.toLowerCase() !== user.email)) {
+        if (!user.password || !currentPassword || !(await user.comparePassword(currentPassword))) {
+            throw new BusinessRuleError('Current password is required and must be correct.', 'CURRENT_PASSWORD_REQUIRED');
+        }
+    }
 
     if (name !== undefined) user.name = name;
     if (email !== undefined) user.email = email;

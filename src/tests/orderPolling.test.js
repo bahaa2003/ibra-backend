@@ -243,7 +243,7 @@ describe('[1] pollPendingOrders — core mechanics', () => {
         expect(stats.failed).toBe(1);
 
         const updated = await Order.findById(order._id);
-        expect(updated.status).toBe(ORDER_STATUS.FAILED);
+        expect(updated.status).toBe(ORDER_STATUS.CANCELED);
         expect(updated.failedAt).not.toBeNull();
         expect(updated.refunded).toBe(true);  // refund applied
 

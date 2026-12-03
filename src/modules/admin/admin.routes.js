@@ -106,6 +106,16 @@ const router = Router();
 // ─── Auth guard — applied to every route in this router ──────────────────────
 router.use(authenticate);
 router.use(authorizeRoles('ADMIN', 'SUPERVISOR'));
+router.use('/users/:id', catchAsync(async (req, res, next) => {
+    if (req.user.role === 'SUPERVISOR' && !['GET','HEAD','OPTIONS'].includes(req.method)) {
+        const { User } = require('../users/user.model');
+        const target = await User.findById(req.params.id).select('role');
+        if (!target || target.role !== 'CUSTOMER' || String(target._id) === String(req.user._id)) {
+            throw new (require('../../shared/errors/AppError').AuthorizationError)('Supervisors may modify only customer accounts.');
+        }
+    }
+    next();
+}));
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // DASHBOARD STATISTICS
@@ -149,7 +159,7 @@ router.patch('/users/:id/avatar', authorizeRoles('ADMIN'), avatarUpload.single('
 // ═══════════════════════════════════════════════════════════════════════════════
 
 router.get('/providers', requireAnyPermission('suppliers.manage', 'products.manage', 'manage_providers', 'manage_products'), providersCtrl.listProviders);
-router.post('/providers', requirePermission('suppliers.manage'), validateBody(schemas.createProvider), providersCtrl.createProvider);
+router.post('/providers', authorizeRoles('ADMIN'), validateBody(schemas.createProvider), providersCtrl.createProvider);
 // sub-resource actions BEFORE /:id to avoid param collision
 router.get('/providers/:id/balance', requirePermission('suppliers.manage'), providersCtrl.getProviderBalance);
 router.get('/providers/:id/products', requirePermission('suppliers.manage'), providersCtrl.getProviderLiveProducts);
@@ -158,7 +168,7 @@ router.get('/providers/:id/check-order', requirePermission('suppliers.manage'), 
 router.get('/providers/:providerId/products/:externalProductId/price', requirePermission('suppliers.manage'), providersCtrl.getProductPrice);
 router.patch('/providers/:id/toggle', requirePermission('suppliers.manage'), providersCtrl.toggleProvider);
 router.get('/providers/:id', requirePermission('suppliers.manage'), providersCtrl.getProviderById);
-router.patch('/providers/:id', requirePermission('suppliers.manage'), validateBody(schemas.updateProvider), providersCtrl.updateProvider);
+router.patch('/providers/:id', authorizeRoles('ADMIN'), validateBody(schemas.updateProvider), providersCtrl.updateProvider);
 router.delete('/providers/:id', requirePermission('suppliers.manage'), providersCtrl.deleteProvider);
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -206,6 +216,9 @@ router.get('/currencies', authorizeRoles('ADMIN'), catchAsync(async (req, res) =
 
 router.patch('/currencies/:code', authorizeRoles('ADMIN'), validateBody(schemas.updateCurrency), catchAsync(async (req, res) => {
     const { platformRate, markupPercentage, isActive, applyDebtAdjustment } = req.body;
+    if (applyDebtAdjustment && !/^[A-Za-z0-9_-]{16,128}$/.test(req.get('Idempotency-Key') || '')) {
+        throw new (require('../../shared/errors/AppError').BusinessRuleError)('A stable Idempotency-Key is required for debt adjustments.','IDEMPOTENCY_KEY_REQUIRED');
+    }
     const code = req.params.code.toUpperCase();
 
     // Delegate to the canonical currency service (handles debt adjustment internally)
@@ -215,6 +228,7 @@ router.patch('/currencies/:code', authorizeRoles('ADMIN'), validateBody(schemas.
         markupPercentage,
         applyDebtAdjustment,
         adminId: req.user._id,
+        idempotencyKey:req.get('Idempotency-Key'),
     });
 
     // Handle isActive separately (toggle status)
@@ -320,7 +334,7 @@ router.patch('/deposits/:id/approve', requirePermission('topups.review'), valida
             currency: req.body.currency,
             adminNotes: req.body.adminNotes,
         },
-        { actorId: req.user._id, actorRole: 'ADMIN', ipAddress: req.ip, userAgent: req.get('User-Agent') }
+        { actorId: req.user._id, actorRole: req.user.role, ipAddress: req.ip, userAgent: req.get('User-Agent') }
     );
     sendSuccess(res, deposit, 'Deposit approved and wallet credited.');
 }));
@@ -330,7 +344,7 @@ router.patch('/deposits/:id/reject', requirePermission('topups.review'), validat
         req.params.id,
         req.user._id,
         req.body.adminNotes ?? null,
-        { actorId: req.user._id, actorRole: 'ADMIN', ipAddress: req.ip, userAgent: req.get('User-Agent') }
+        { actorId: req.user._id, actorRole: req.user.role, ipAddress: req.ip, userAgent: req.get('User-Agent') }
     );
     sendSuccess(res, deposit, 'Deposit request rejected.');
 }));
@@ -343,11 +357,11 @@ router.patch('/deposits/:id/reject', requirePermission('topups.review'), validat
 router.patch('/deposits/:id/review', requirePermission('topups.review'), validateBody(schemas.reviewDeposit), catchAsync(async (req, res) => {
     const { id } = req.params;
     const { status, adminNotes } = req.body;
-    const auditCtx = { actorId: req.user._id, actorRole: 'ADMIN', ipAddress: req.ip, userAgent: req.get('User-Agent') };
+    const auditCtx = { actorId: req.user._id, actorRole: req.user.role, ipAddress: req.ip, userAgent: req.get('User-Agent') };
 
     let deposit;
     if (status === 'APPROVED') {
-        deposit = await depositSvc.approveDeposit(id, req.user._id, auditCtx);
+        deposit = await depositSvc.approveDeposit(id, req.user._id, {}, auditCtx);
         sendSuccess(res, deposit, 'Deposit approved and wallet credited.');
     } else {
         deposit = await depositSvc.rejectDeposit(id, req.user._id, adminNotes || null, auditCtx);

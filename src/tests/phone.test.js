@@ -127,7 +127,7 @@ describe('phone normalization and completion', () => {
             name: 'Google Pending', email: 'google-phone@test.com', googleId: 'google-phone-id',
             role: ROLES.CUSTOMER, groupId: group._id, status: USER_STATUS.PENDING, verified: true,
         });
-        const start = authService.loginWithGoogle(user);
+        const start = await authService.loginWithGoogle(user);
         expect(start.token).toBeUndefined();
         expect(start.completionToken).toBeTruthy();
 
@@ -170,10 +170,11 @@ describe('phone normalization and completion', () => {
     it('preserves 2FA before returning legacy completion state', async () => {
         const group = await createGroup({ name: '2FA completion group', percentage: 0 });
         const customer = await createCustomer({ groupId: group._id });
-        const tempToken = authService.signTwoFactorTempToken(customer._id, ROLES.CUSTOMER);
+        customer.isTwoFactorEnabled = true;
+        await customer.save();
+        const tempToken = authService.signTwoFactorTempToken(customer);
         await User.findByIdAndUpdate(customer._id, {
             $set: {
-                isTwoFactorEnabled: true,
                 twoFactorOtp: authService.hashSecret('123456'),
                 twoFactorOtpExpires: new Date(Date.now() + 60_000),
                 twoFactorTempToken: authService.hashSecret(tempToken),
@@ -212,10 +213,10 @@ describe('phone normalization and completion', () => {
             role: ROLES.CUSTOMER, groupId: group._id, status: USER_STATUS.REJECTED, verified: true,
         });
 
-        const result = authService.loginWithGoogle(active);
+        const result = await authService.loginWithGoogle(active);
         expect(result.token).toBeTruthy();
         expect(result.completionToken).toBeUndefined();
-        expect(() => authService.loginWithGoogle(rejected))
-            .toThrow(/rejected/i);
+        await expect(authService.loginWithGoogle(rejected))
+            .rejects.toThrow(/rejected/i);
     });
 });

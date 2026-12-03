@@ -92,9 +92,11 @@ const getAdapter = (provider, adapterOptions = {}) => {
     const bySlug = (provider.slug ?? '').toLowerCase().trim();
     const byName = (provider.name ?? '').toLowerCase().trim();
 
-    const AdapterClass = registry.get(bySlug)
-        ?? registry.get(byName)
-        ?? MockProviderAdapter;
+    const registered = registry.get(bySlug) ?? registry.get(byName);
+    if (process.env.NODE_ENV === 'production' && (!registered || registered === MockProviderAdapter)) {
+        throw new Error('Unsupported supplier adapter. Mock fulfillment is prohibited in production.');
+    }
+    const AdapterClass = registered ?? MockProviderAdapter;
 
     return new AdapterClass(provider, adapterOptions);
 };

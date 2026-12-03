@@ -49,6 +49,7 @@ const generate2FASecret = catchAsync(async (req, res) => {
 const enable2FA = catchAsync(async (req, res) => {
     const result = await authService.enable2FA({
         userId: req.user._id,
+        sessionAuth: req.auth,
         otp: req.body.otp,
         tempToken: req.body.tempToken,
         requestId: req.body.requestId,
@@ -59,6 +60,7 @@ const enable2FA = catchAsync(async (req, res) => {
 const disable2FA = catchAsync(async (req, res) => {
     const result = await authService.disable2FA({
         userId: req.user._id,
+        sessionAuth: req.auth,
         currentPassword: req.body.currentPassword || req.body.password,
     });
     sendSuccess(res, result, 'Two-factor authentication disabled.');
@@ -116,27 +118,11 @@ const resendVerification = catchAsync(async (req, res) => {
  * req.user is set by the Passport strategy.
  */
 const googleCallback = catchAsync(async (req, res) => {
-    const result = await authService.loginWithGoogle(req.user);
-
-    // Derive the FE base URL from the configured verify-redirect URL
-    const frontendBase = config.frontend.verifyRedirectUrl
-        .replace(/\/email-verified.*$/, '')   // strip path, keep origin
-        .replace(/\/+$/, '');                  // strip trailing slashes
-
-    if (result.profileCompletionRequired && result.completionToken) {
-        return res.redirect(
-            `${frontendBase}/auth?status=profile_completion_required#profileCompletionToken=${encodeURIComponent(result.completionToken)}`
-        );
-    }
-
-    // If admin not yet approved — redirect frontend can show "pending" message
-    if (!result.token) {
-        return res.redirect(`${frontendBase}/auth?status=pending`);
-    }
-
-    // Redirect with JWT in query param so the SPA can capture it.
-    // FE loginWithGoogle() reads ?token= from window.location.search.
-    res.redirect(`${frontendBase}/auth?token=${result.token}`);
+    const frontendBase = new URL(config.frontend.verifyRedirectUrl).origin;
+    const code = await require('../../shared/security/oauthHandoff').issue(req.user._id, req.oauthChallenge);
+    res.set('Cache-Control', 'no-store');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.redirect(frontendBase + '/auth?code=' + encodeURIComponent(code));
 });
 
 const completeGoogleProfile = catchAsync(async (req, res) => {

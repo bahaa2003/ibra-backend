@@ -441,7 +441,8 @@ describe('API token management', () => {
         expect(result.user.apiToken).toBeUndefined();
 
         const fresh = await User.findById(customer._id).select('+apiToken');
-        expect(fresh.apiToken).toBe(result.apiToken);
+        expect(fresh.apiToken).toBe('sha256:' + require('crypto').createHash('sha256').update(result.apiToken).digest('hex'));
+        expect(fresh.apiToken).not.toBe(result.apiToken);
     });
 
     it('updateUser enables API access and generates apiToken when missing', async () => {
@@ -451,7 +452,7 @@ describe('API token management', () => {
         const fresh = await User.findById(customer._id).select('+apiToken');
 
         expect(fresh.isApiEnabled).toBe(true);
-        expect(fresh.apiToken).toMatch(/^[a-f0-9]{64}$/);
+        expect(fresh.apiToken).toMatch(/^sha256:[a-f0-9]{64}$/);
     });
 });
 

@@ -1,0 +1,22 @@
+'use strict';
+const router=require('express').Router();
+const mfa=require('./mfa.service');
+const catchAsync=require('../../shared/utils/catchAsync');
+const authLimiter=require('express-rate-limit').rateLimit({windowMs:900000,limit:100,store:new (require('../../shared/security/mongoRateStore'))('mfa-ip'),standardHeaders:true,legacyHeaders:false});
+const bearer=req=>String(req.headers.authorization||'').replace(/^Bearer /,'');
+router.use(authLimiter,(req,res,next)=>{res.set('Cache-Control','no-store');next();});
+const context=catchAsync(async(req,res,next)=>{req.mfaContext=await mfa.context(bearer(req));next();});
+const run=fn=>catchAsync(async(req,res)=>{const data=await fn(req);res.json({success:true,data});});
+router.get('/status',context,run(req=>({totpEnabled:req.mfaContext.user.totpEnabled,emailOtpEnabled:req.mfaContext.user.isTwoFactorEnabled,
+ mandatory:require('../../shared/security/tokens').privileged(req.mfaContext.user),sessionExpiresAt:req.mfaContext.auth.sessionExpiresAt})));
+router.post('/enroll',context,run(req=>{const {user,auth}=req.mfaContext;if(user.totpEnabled)mfa.fresh(auth);return mfa.issue(user,'enroll',auth);}));
+router.post('/confirm',context,run(req=>mfa.verify({tempToken:req.body.tempToken,otp:req.body.otp,kind:'enroll',enrollmentUserId:req.mfaContext.user._id})));
+router.post('/verify',run(req=>mfa.verify({tempToken:req.body.tempToken,otp:req.body.otp,recoveryCode:req.body.recoveryCode,kind:'login'})));
+router.post('/step-up',context,run(req=>mfa.issue(req.mfaContext.user,'step-up',req.mfaContext.auth)));
+router.post('/step-up/verify',context,run(req=>mfa.verify({tempToken:req.body.tempToken,otp:req.body.otp,kind:'step-up',sourceAuth:req.mfaContext.auth})));
+router.post('/recovery/regenerate',context,run(req=>mfa.regenerate(req.mfaContext)));
+router.post('/disable',context,run(req=>mfa.disable(req.mfaContext)));
+router.post('/recovery/request',context,run(req=>mfa.requestRecovery(req.mfaContext,req.body.targetId,req.body.evidenceReference)));
+router.post('/recovery/approve',context,run(req=>mfa.approveRecovery(req.mfaContext,req.body.requestId)));
+router.post('/logout',context,run(async req=>{await require('../users/user.model').User.updateOne({_id:req.mfaContext.user._id},{$set:{sessionVersion:require('crypto').randomUUID()}});return {loggedOut:true};}));
+module.exports=router;

@@ -1,6 +1,8 @@
 'use strict';
 
 const mongoose = require('mongoose');
+const transact = require('../../shared/security/transaction');
+const { writeAuditLog } = require('../audit/audit.service');
 const { DepositRequest, DEPOSIT_STATUS } = require('./deposit.model');
 const { User } = require('../users/user.model');
 const { creditWalletDirect } = require('../wallet/wallet.service');
@@ -87,7 +89,7 @@ const createDepositRequest = async ({
         receiptImage,
         notes,
         status: DEPOSIT_STATUS.PENDING,
-    });
+    }).catch(error=>{if(error.code===11000)throw new BusinessRuleError('A deposit is already pending review.','DUPLICATE_PENDING_DEPOSIT');throw error;});
 
     // Audit: fire-and-forget
     createAuditLog({
@@ -181,8 +183,9 @@ const createDepositRequest = async ({
  * @returns {Promise<DepositRequest>}
  */
 const approveDeposit = async (depositId, adminId, adminOverrides = {}, auditContext = null) => {
-    // Pre-read to give clear error messages if status is already wrong
-    const existing = await DepositRequest.findById(depositId);
+    const approved = await transact(async (session) => {
+    // Read within the transaction; conflicting pending edits force a retry.
+    const existing = await DepositRequest.findById(depositId).session(session);
     if (!existing) throw new NotFoundError('DepositRequest');
 
     if (existing.status === DEPOSIT_STATUS.APPROVED) {
@@ -206,7 +209,7 @@ const approveDeposit = async (depositId, adminId, adminOverrides = {}, auditCont
         adminOverrides.currency || existing.currency || 'USD'
     ).toUpperCase();
 
-    if (finalAmount <= 0) {
+    if (!Number.isFinite(finalAmount) || finalAmount <= 0) {
         throw new BusinessRuleError('Deposit amount must be greater than zero.', 'INVALID_AMOUNT');
     }
 
@@ -231,7 +234,7 @@ const approveDeposit = async (depositId, adminId, adminOverrides = {}, auditCont
     const updated = await DepositRequest.findOneAndUpdate(
         { _id: depositId, status: DEPOSIT_STATUS.PENDING },
         { $set: $setFields },
-        { new: true }
+        { new: true, session }
     );
 
     if (!updated) {
@@ -246,7 +249,7 @@ const approveDeposit = async (depositId, adminId, adminOverrides = {}, auditCont
     //
     // Case 1 (same currency): Deposit SAR, wallet SAR → credit exact amount.
     // Case 2 (cross-currency): Deposit EGP, wallet SAR → EGP → USD → SAR.
-    const userDoc = await User.findById(updated.userId).select('currency');
+    const userDoc = await User.findById(updated.userId).select('currency').session(session);
     const walletCurrency = (userDoc?.currency ?? 'USD').toUpperCase();
 
     let walletCreditAmount;
@@ -273,9 +276,16 @@ const approveDeposit = async (depositId, adminId, adminOverrides = {}, auditCont
         amount: walletCreditAmount,
         reference: updated._id,
         description: `Deposit #${updated._id.toString().slice(-6)} (${finalAmount} ${finalCurrency})`,
+        session,
     });
 
-    // ── Audit: fire-and-forget ────────────────────────────────────────────
+    await writeAuditLog({ actorId: auditContext?.actorId || adminId, actorRole: auditContext?.actorRole || ACTOR_ROLES.ADMIN,
+        action: DEPOSIT_ACTIONS.APPROVED, entityType: ENTITY_TYPES.DEPOSIT, entityId: updated._id,
+        metadata: { walletCreditAmount, walletCurrency, finalAmount, finalCurrency, originalRequestedAmount:existing.requestedAmount }, session });
+    return { updated, existing, finalAmount, finalCurrency, walletCurrency, walletCreditAmount, conversionNote };
+    });
+    const { updated, existing, finalAmount, finalCurrency, walletCurrency, walletCreditAmount, conversionNote } = approved;
+    // ── Post-commit notifications and supplementary audit ──────────────────
     const actorId = auditContext?.actorId ?? adminId;
     const actorRole = auditContext?.actorRole ?? ACTOR_ROLES.ADMIN;
     const ipAddress = auditContext?.ipAddress ?? null;
@@ -368,7 +378,9 @@ const rejectDeposit = async (depositId, adminId, adminNotes = null, auditContext
     deposit.reviewedBy = adminId;
     deposit.reviewedAt = new Date();
     if (adminNotes) deposit.adminNotes = adminNotes;
-    await deposit.save();
+    const rejected = await DepositRequest.findOneAndUpdate({ _id: deposit._id, status: DEPOSIT_STATUS.PENDING },
+        { $set: { status: DEPOSIT_STATUS.REJECTED, reviewedBy: adminId, reviewedAt: deposit.reviewedAt, adminNotes: deposit.adminNotes } }, { new:true });
+    if (!rejected) throw new BusinessRuleError('Deposit already reviewed.', 'DEPOSIT_ALREADY_APPROVED');
 
     // Audit: fire-and-forget after save
     createAuditLog({
@@ -532,7 +544,10 @@ const updatePendingDeposit = async (depositId, data, adminId) => {
         deposit.amountUsd = Number((deposit.requestedAmount / deposit.exchangeRate).toFixed(2));
     }
 
-    await deposit.save();
+    const edited = await DepositRequest.findOneAndUpdate({ _id: deposit._id, status: DEPOSIT_STATUS.PENDING,
+        updatedAt: deposit.updatedAt }, { $set: { requestedAmount: deposit.requestedAmount, amountUsd: deposit.amountUsd } },
+        { new: true, runValidators: true });
+    if (!edited) throw new BusinessRuleError('Deposit changed during edit.', 'DEPOSIT_NOT_PENDING');
 
     createAuditLog({
         actorId: adminId,

@@ -157,301 +157,71 @@ const getTransactionHistory = async (userId, { page = 1, limit = 20 } = {}) => {
  *
  * No MongoDB transactions — uses atomic findOneAndUpdate + sequential create.
  */
-const addFunds = async (userId, amount, reason, actorContext) => {
+const WalletAdjustment = require('../wallet/walletAdjustment.model');
+const transact = require('../../shared/security/transaction');
+const { writeAuditLog } = require('../audit/audit.service');
+const crypto = require('crypto');
+const adjustWallet = async (operation, userId, rawAmount, reason, actorContext) => {
     const actor = normalizeActorContext(actorContext);
-    const parsedAmount = safeRound(Number(amount));
-
-    if (parsedAmount <= 0 || parsedAmount > MAX_ADJUSTMENT) {
-        throw new BusinessRuleError(
-            `Adjustment amount must be between 0.01 and ${MAX_ADJUSTMENT}.`,
-            'INVALID_ADJUSTMENT_AMOUNT'
-        );
+    const amount = safeRound(Number(rawAmount));
+    if (!Number.isFinite(amount) || (operation !== 'SET' && amount <= 0) ||
+        Math.abs(amount) > MAX_ADJUSTMENT * (operation === 'SET' ? 10 : 1)) {
+        throw new BusinessRuleError('Invalid adjustment amount.', 'INVALID_ADJUSTMENT_AMOUNT');
     }
-
-    // Fetch user first to compute credit repayment
-    const user = await User.findById(userId);
-    if (!user) throw new NotFoundError('User');
-    assertSupervisorWalletAccess({ actor, targetUser: user, operation: 'ADD' });
-
-    const userCurrency = user.currency || 'USD';
-    const balanceBefore = safeRound(user.walletBalance || 0);
-    const creditUsedBefore = safeRound(user.creditUsed || 0);
-
-    // If user has drawn credit (creditUsed > 0), adding funds repays credit first.
-    // Example: balance=-50, creditUsed=50, add 80 → creditUsed=0, balance=30
-    let creditRepaid = 0;
-    if (creditUsedBefore > 0 && balanceBefore < 0) {
-        creditRepaid = safeRound(Math.min(parsedAmount, creditUsedBefore));
+    const key = actorContext?.idempotencyKey || crypto.randomUUID();
+    const actorId = String(actor.actorId || 'internal');
+    const fingerprint = crypto.createHash('sha256').update(JSON.stringify([operation, String(userId), amount, reason || ''])).digest('hex');
+    const replay = async (session) => {
+        const record = await WalletAdjustment.findOne({ actorId, key }).session(session || null);
+        if (!record) return null;
+        if (record.fingerprint !== fingerprint) throw new BusinessRuleError('Idempotency key payload mismatch.', 'IDEMPOTENCY_CONFLICT');
+        return { transaction: await WalletTransaction.findById(record.transactionId).session(session || null), replayed: true };
+    };
+    let result;
+    try {
+        result = await transact(async (session) => {
+            const previous = await replay(session);
+            if (previous) return previous;
+            const user = await User.findById(userId).session(session);
+            if (!user || user.deletedAt) throw new NotFoundError('User');
+            if (operation === 'ADD') assertSupervisorWalletAccess({ actor, targetUser: user, operation });
+            else assertAdminOnlyWalletOperation(actor, 'Wallet adjustment');
+            const balanceBefore = safeRound(user.walletBalance || 0);
+            const balanceAfter = operation === 'SET' ? amount : safeRound(balanceBefore + (operation === 'ADD' ? amount : -amount));
+            // IBRA stores debt in walletBalance. creditUsed is diagnostic, not a second debit.
+            if (operation === 'DEDUCT' && balanceAfter < -Number(user.creditLimit || 0)) {
+                throw new BusinessRuleError('Insufficient balance and credit.', 'INSUFFICIENT_BALANCE');
+            }
+            const creditUsedAfter = safeRound(Math.min(Math.max(0, -balanceAfter), Number(user.creditLimit || 0)));
+            const delta = safeRound(balanceAfter - balanceBefore);
+            user.walletBalance = balanceAfter;
+            user.creditUsed = creditUsedAfter;
+            await user.save({ session });
+            const [transaction] = await WalletTransaction.create([{
+                executionCurrency:user.currency, userId, type: delta >= 0 ? TRANSACTION_TYPES.CREDIT : TRANSACTION_TYPES.DEBIT,
+                amount: Math.abs(delta), balanceBefore, balanceAfter, reference: null,
+                status: 'COMPLETED', description: reason || ('Admin wallet ' + operation),
+            }], { session });
+            await WalletAdjustment.create([{ actorId, key, fingerprint, transactionId: transaction._id }], { session });
+            await writeAuditLog({ actorId: actor.actorId, actorRole: actor.actorRole,
+                action: ADMIN_ACTIONS.WALLET_ADJUSTED, entityType: ENTITY_TYPES.WALLET, entityId: userId,
+                metadata: { type: operation, amount, balanceBefore, balanceAfter, creditUsedAfter, transactionId: transaction._id },
+                ipAddress: actor.ipAddress, userAgent: actor.userAgent, session,
+            });
+            return { transaction, user: { walletBalance: balanceAfter, creditUsed: creditUsedAfter }, currency: user.currency };
+        });
+    } catch (error) {
+        if (error.code === 11000) { const previous = await replay(); if (previous) return previous; }
+        throw error;
     }
-
-    const balanceAfter = safeRound(balanceBefore + parsedAmount);
-    const creditUsedAfter = safeRound(creditUsedBefore - creditRepaid);
-
-    // Atomic update
-    await User.findByIdAndUpdate(userId, {
-        $set: {
-            walletBalance: balanceAfter,
-            creditUsed: creditUsedAfter,
-        },
-    });
-
-    // Create the wallet transaction record
-    const transaction = await WalletTransaction.create({
-        userId,
-        type: TRANSACTION_TYPES.CREDIT,
-        amount: parsedAmount,
-        balanceBefore,
-        balanceAfter,
-        reference: null,
-        status: 'COMPLETED',
-        description: reason || `Admin manual credit (${userCurrency})`,
-    });
-
-    // Audit (fire-and-forget)
-    createAuditLog({
-        actorId: actor.actorId,
-        actorRole: actor.actorRole,
-        action: ADMIN_ACTIONS.WALLET_ADJUSTED,
-        entityType: ENTITY_TYPES.WALLET,
-        entityId: userId,
-        metadata: {
-            type: 'ADD',
-            amount: parsedAmount,
-            currency: userCurrency,
-            reason,
-            userId,
-            balanceBefore,
-            balanceAfter,
-            creditRepaid,
-            transactionId: transaction._id,
-        },
-        ipAddress: actor.ipAddress,
-        userAgent: actor.userAgent,
-    });
-
-    notifyManualWalletAdjustment({
-        userId,
-        operation: 'ADD',
-        amount: parsedAmount,
-        currency: userCurrency,
-        transactionId: transaction._id,
-        balanceBefore,
-        balanceAfter,
-        actorRole: actor.actorRole,
-    });
-
-    return { transaction };
+    if (!result.replayed) notifyManualWalletAdjustment({ userId, operation, amount,
+        currency: result.currency, transactionId: result.transaction._id,
+        balanceBefore: result.transaction.balanceBefore, balanceAfter: result.transaction.balanceAfter, actorRole: actor.actorRole });
+    return result;
 };
-
-/**
- * Admin: deduct funds from a user's wallet balance.
- *
- * IMPORTANT: The `amount` parameter is always in the USER'S LOCAL CURRENCY
- * (the same currency as their walletBalance). No USD conversion is applied.
- *
- * CREDIT LIMIT ENFORCEMENT:
- *   available = walletBalance + (creditLimit - creditUsed)
- *   Deduction allowed only if: amount <= available
- *   newBalance = walletBalance - amount (can go negative up to -creditLimit)
- */
-const deductFunds = async (userId, amount, reason, actorContext) => {
-    const actor = normalizeActorContext(actorContext);
-    const parsedAmount = safeRound(Number(amount));
-
-    if (parsedAmount <= 0 || parsedAmount > MAX_ADJUSTMENT) {
-        throw new BusinessRuleError(
-            `Adjustment amount must be between 0.01 and ${MAX_ADJUSTMENT}.`,
-            'INVALID_ADJUSTMENT_AMOUNT'
-        );
-    }
-
-    // Fetch user to check credit limit
-    const user = await User.findById(userId);
-    if (!user) throw new NotFoundError('User');
-    assertAdminOnlyWalletOperation(actor, 'Wallet deduction');
-
-    const userCurrency = user.currency || 'USD';
-    const balanceBefore = safeRound(user.walletBalance || 0);
-    const creditLimit = safeRound(Math.abs(Number(user.creditLimit || 0)));
-    const creditUsedBefore = safeRound(user.creditUsed || 0);
-    const availableCredit = safeRound(creditLimit - creditUsedBefore);
-    const totalAvailable = safeRound(balanceBefore + availableCredit);
-
-    if (parsedAmount > totalAvailable) {
-        throw new BusinessRuleError(
-            `Insufficient funds. Available: ${totalAvailable.toFixed(2)} ${userCurrency} ` +
-            `(balance: ${balanceBefore.toFixed(2)}, available credit: ${availableCredit.toFixed(2)}).`,
-            'INSUFFICIENT_BALANCE'
-        );
-    }
-
-    // Calculate new balance and credit usage
-    const balanceAfter = safeRound(balanceBefore - parsedAmount);
-
-    // If balance goes negative, the deficit is drawn from credit
-    let creditDrawn = 0;
-    if (balanceAfter < 0) {
-        // How much of the credit line is now being used
-        creditDrawn = safeRound(Math.min(Math.abs(balanceAfter), availableCredit));
-    }
-    const creditUsedAfter = safeRound(creditUsedBefore + creditDrawn);
-
-    // Atomic update
-    await User.findByIdAndUpdate(userId, {
-        $set: {
-            walletBalance: balanceAfter,
-            creditUsed: creditUsedAfter,
-        },
-    });
-
-    // Create the wallet transaction record
-    const transaction = await WalletTransaction.create({
-        userId,
-        type: TRANSACTION_TYPES.DEBIT,
-        amount: parsedAmount,
-        balanceBefore,
-        balanceAfter,
-        reference: null,
-        status: 'COMPLETED',
-        description: reason || `Admin manual debit (${userCurrency})`,
-    });
-
-    // Audit (fire-and-forget)
-    createAuditLog({
-        actorId: actor.actorId,
-        actorRole: actor.actorRole,
-        action: ADMIN_ACTIONS.WALLET_ADJUSTED,
-        entityType: ENTITY_TYPES.WALLET,
-        entityId: userId,
-        metadata: {
-            type: 'DEDUCT',
-            amount: parsedAmount,
-            currency: userCurrency,
-            reason,
-            userId,
-            balanceBefore,
-            balanceAfter,
-            creditDrawn,
-            creditUsedBefore,
-            creditUsedAfter,
-            transactionId: transaction._id,
-        },
-        ipAddress: actor.ipAddress,
-        userAgent: actor.userAgent,
-    });
-
-    notifyManualWalletAdjustment({
-        userId,
-        operation: 'DEDUCT',
-        amount: parsedAmount,
-        currency: userCurrency,
-        transactionId: transaction._id,
-        balanceBefore,
-        balanceAfter,
-        actorRole: actor.actorRole,
-    });
-
-    return { transaction };
-};
-
-// ─── Admin Force Set Balance ──────────────────────────────────────────────────
-
-/**
- * Admin: forcefully set a user's wallet balance to an exact value.
- *
- * This bypasses credit limit checks — it is an admin override.
- * The amount parameter IS the desired new balance (can be negative).
- * Credit usage is recalculated based on the new balance.
- */
-const setBalance = async (userId, targetBalance, reason, actorContext) => {
-    const actor = normalizeActorContext(actorContext);
-    const newBalance = safeRound(Number(targetBalance));
-
-    if (!Number.isFinite(newBalance)) {
-        throw new BusinessRuleError('Target balance must be a valid number.', 'INVALID_AMOUNT');
-    }
-
-    if (Math.abs(newBalance) > MAX_ADJUSTMENT * 10) {
-        throw new BusinessRuleError(
-            `Target balance magnitude exceeds maximum (${MAX_ADJUSTMENT * 10}).`,
-            'INVALID_ADJUSTMENT_AMOUNT'
-        );
-    }
-
-    const user = await User.findById(userId);
-    if (!user) throw new NotFoundError('User');
-    assertAdminOnlyWalletOperation(actor, 'Setting exact wallet balance');
-
-    const userCurrency = user.currency || 'USD';
-    const balanceBefore = safeRound(user.walletBalance || 0);
-    const creditLimit = safeRound(Math.abs(Number(user.creditLimit || 0)));
-
-    // Recalculate credit usage based on the new balance
-    // If newBalance < 0, creditUsed = min(|newBalance|, creditLimit)
-    const creditUsedAfter = newBalance < 0
-        ? safeRound(Math.min(Math.abs(newBalance), creditLimit))
-        : 0;
-
-    // Atomic update
-    await User.findByIdAndUpdate(userId, {
-        $set: {
-            walletBalance: newBalance,
-            creditUsed: creditUsedAfter,
-        },
-    });
-
-    // Determine transaction type based on direction
-    const delta = safeRound(newBalance - balanceBefore);
-    const txType = delta >= 0 ? TRANSACTION_TYPES.CREDIT : TRANSACTION_TYPES.DEBIT;
-
-    // Create the wallet transaction record
-    const transaction = await WalletTransaction.create({
-        userId,
-        type: txType,
-        amount: safeRound(Math.abs(delta)),
-        balanceBefore,
-        balanceAfter: newBalance,
-        reference: null,
-        status: 'COMPLETED',
-        description: reason || `Admin set balance to ${newBalance} (${userCurrency})`,
-    });
-
-    // Audit (fire-and-forget)
-    createAuditLog({
-        actorId: actor.actorId,
-        actorRole: actor.actorRole,
-        action: ADMIN_ACTIONS.WALLET_ADJUSTED,
-        entityType: ENTITY_TYPES.WALLET,
-        entityId: userId,
-        metadata: {
-            type: 'SET',
-            targetBalance: newBalance,
-            delta,
-            currency: userCurrency,
-            reason,
-            userId,
-            balanceBefore,
-            balanceAfter: newBalance,
-            creditUsedAfter,
-            transactionId: transaction._id,
-        },
-        ipAddress: actor.ipAddress,
-        userAgent: actor.userAgent,
-    });
-
-    notifyManualWalletAdjustment({
-        userId,
-        operation: 'SET',
-        amount: newBalance,
-        currency: userCurrency,
-        transactionId: transaction._id,
-        balanceBefore,
-        balanceAfter: newBalance,
-        actorRole: actor.actorRole,
-    });
-
-    return { transaction, user: { walletBalance: newBalance, creditUsed: creditUsedAfter } };
-};
+const addFunds = (userId, amount, reason, actor) => adjustWallet('ADD', userId, amount, reason, actor);
+const deductFunds = (userId, amount, reason, actor) => adjustWallet('DEDUCT', userId, amount, reason, actor);
+const setBalance = (userId, amount, reason, actor) => adjustWallet('SET', userId, amount, reason, actor);
 
 // ─── Bulk Debt Adjustment (Currency Devaluation) ─────────────────────────────
 
@@ -471,214 +241,41 @@ const setBalance = async (userId, targetBalance, reason, actorContext) => {
  * @param {string}          [currencyCode] - ISO 4217 code to filter users by (e.g. 'EGP')
  * @returns {{ usersAdjusted, totalAdjustment, totalUsersInDebt, errors }}
  */
-const adjustNegativeBalancesForInflation = async (percentageIncrease, actorContext, currencyCode = null) => {
-    const actor = normalizeActorContext(actorContext);
-    assertAdminOnlyWalletOperation(actor, 'Debt adjustment');
-
-    if (percentageIncrease <= 0 || percentageIncrease > 100) {
-        throw new BusinessRuleError(
-            'Percentage must be between 0.01 and 100.',
-            'INVALID_PERCENTAGE'
-        );
-    }
-
-    const multiplier = percentageIncrease / 100;
-
-    // Build query — filter by currency if provided
-    const query = { walletBalance: { $lt: 0 }, deletedAt: null };
-    if (currencyCode) {
-        query.currency = currencyCode.toUpperCase();
-    }
-
-    const usersInDebt = await User.find(query).select('_id walletBalance creditLimit creditUsed currency');
-
-    if (usersInDebt.length === 0) {
-        return { usersAdjusted: 0, totalAdjustment: 0, totalUsersInDebt: 0, errors: [] };
-    }
-
-    let usersAdjusted = 0;
-    let totalAdjustment = 0;
-    const errors = [];
-
-    for (const user of usersInDebt) {
-        try {
-            const balanceBefore = safeRound(user.walletBalance);
-            const adjustment = safeRound(Math.abs(balanceBefore) * multiplier);
-
-            // Skip negligible adjustments (less than 0.01)
-            if (adjustment < 0.01) continue;
-
-            const balanceAfter = safeRound(balanceBefore - adjustment);
-            const creditLimit = safeRound(Math.abs(Number(user.creditLimit || 0)));
-            const creditUsedBefore = safeRound(user.creditUsed || 0);
-
-            // Recalculate credit usage: if balance goes deeper negative,
-            // creditUsed increases by the adjustment (capped at creditLimit)
-            const creditUsedAfter = balanceAfter < 0
-                ? safeRound(Math.min(Math.abs(balanceAfter), creditLimit))
-                : 0;
-
-            // Atomic balance update
-            await User.findByIdAndUpdate(user._id, {
-                $set: {
-                    walletBalance: balanceAfter,
-                    creditUsed: creditUsedAfter,
-                },
-            });
-
-            // Create auditable wallet transaction
-            await WalletTransaction.create({
-                userId: user._id,
-                type: TRANSACTION_TYPES.DEBT_ADJUSTMENT,
-                amount: adjustment,
-                balanceBefore,
-                balanceAfter,
-                reference: null,
-                status: 'COMPLETED',
-                description: `Debt adjustment due to ${currencyCode || 'currency'} rate increase (${percentageIncrease}%)`,
-            });
-
-
-            usersAdjusted++;
-            totalAdjustment = safeRound(totalAdjustment + adjustment);
-        } catch (err) {
-            errors.push({ userId: user._id.toString(), error: err.message });
+const adjustDebtBatch = async (direction,percentage,actorContext,currencyCode=null,existingSession=null) => {
+    const actor=normalizeActorContext(actorContext);
+    if (actor.actorRole!==ACTOR_ROLES.ADMIN || !actor.actorId) throw new AuthorizationError('Administrator context required.');
+    if (!Number.isFinite(percentage) || percentage<=0 || percentage>100) throw new BusinessRuleError('Percentage must be between 0.01 and 100.','INVALID_PERCENTAGE');
+    const key=actorContext?.idempotencyKey || crypto.randomUUID();
+    const actorId=String(actor.actorId),fingerprint=crypto.createHash('sha256').update(JSON.stringify([direction,percentage,currencyCode])).digest('hex');
+    const execute=async session=>{
+        const previous=await WalletAdjustment.findOne({actorId,key}).session(session);
+        if(previous){if(previous.fingerprint!==fingerprint)throw new BusinessRuleError('Idempotency key payload mismatch.','IDEMPOTENCY_CONFLICT');return previous.result;}
+        const query={walletBalance:{$lt:0},deletedAt:null};if(currencyCode)query.currency=currencyCode.toUpperCase();
+        const users=await User.find(query).session(session);
+        let usersAdjusted=0,totalAdjustment=0;
+        for(const user of users){
+            const balanceBefore=safeRound(user.walletBalance),amount=safeRound(Math.abs(balanceBefore)*percentage/100);
+            if(amount<0.01)continue;
+            const balanceAfter=safeRound(balanceBefore+(direction==='INFLATION'?-amount:amount));
+            user.walletBalance=balanceAfter;user.creditUsed=safeRound(Math.min(Math.max(0,-balanceAfter),Number(user.creditLimit||0)));
+            await user.save({session});
+            const [transaction]=await WalletTransaction.create([{executionCurrency:user.currency,userId:user._id,type:TRANSACTION_TYPES.DEBT_ADJUSTMENT,amount,
+                balanceBefore,balanceAfter,reference:null,status:'COMPLETED',description:'Debt '+direction+' adjustment ('+percentage+'%)'}],{session});
+            await writeAuditLog({actorId:actor.actorId,actorRole:actor.actorRole,action:ADMIN_ACTIONS.DEBT_ADJUSTED,
+                entityType:ENTITY_TYPES.WALLET,entityId:user._id,metadata:{direction,percentage,amount,balanceBefore,balanceAfter,transactionId:transaction._id},session});
+            usersAdjusted++;totalAdjustment=safeRound(totalAdjustment+amount);
         }
+        const result={usersAdjusted,totalAdjustment,totalUsersInDebt:users.length,errors:[]};
+        await WalletAdjustment.create([{actorId,key,fingerprint,result}],{session});return result;
+    };
+    if(existingSession)return execute(existingSession);
+    try{return await transact(execute);}catch(error){
+        if(error.code===11000){const previous=await WalletAdjustment.findOne({actorId,key});if(previous?.fingerprint===fingerprint)return previous.result;}
+        throw error;
     }
-
-    // Single audit log for the bulk operation
-    createAuditLog({
-        actorId: actor.actorId,
-        actorRole: actor.actorRole,
-        action: ADMIN_ACTIONS.DEBT_ADJUSTED,
-        entityType: ENTITY_TYPES.WALLET,
-        entityId: null,
-        metadata: {
-            type: 'BULK_DEBT_ADJUSTMENT',
-            percentageIncrease,
-            usersAdjusted,
-            totalAdjustment,
-            totalUsersInDebt: usersInDebt.length,
-            errors: errors.length > 0 ? errors : undefined,
-        },
-        ipAddress: actor.ipAddress,
-        userAgent: actor.userAgent,
-    });
-    return { usersAdjusted, totalAdjustment, totalUsersInDebt: usersInDebt.length, errors };
 };
-
-// ─── Bulk Debt Relief (Currency Appreciation) ────────────────────────────────
-
-/**
- * Adjust all negative wallet balances by a percentage decrease to account
- * for currency appreciation (debt relief).
- *
- * For each user with walletBalance < 0:
- *   adjustment = |walletBalance| × (percentageDecrease / 100)
- *   newBalance = walletBalance + adjustment  (less negative)
- *
- * A DEBT_ADJUSTMENT transaction is created for each affected user
- * with a clear description so the user understands the credit.
- *
- * @param {number} percentageDecrease - e.g. 5 for a 5% appreciation
- * @param {string|ObjectId} adminId   - the admin who triggered this action
- * @param {string}          [currencyCode] - ISO 4217 code to filter users by
- * @returns {{ usersAdjusted, totalAdjustment, totalUsersInDebt, errors }}
- */
-const adjustNegativeBalancesForDeflation = async (percentageDecrease, actorContext, currencyCode = null) => {
-    const actor = normalizeActorContext(actorContext);
-    assertAdminOnlyWalletOperation(actor, 'Debt adjustment');
-
-    if (percentageDecrease <= 0 || percentageDecrease > 100) {
-        throw new BusinessRuleError(
-            'Percentage must be between 0.01 and 100.',
-            'INVALID_PERCENTAGE'
-        );
-    }
-
-    const multiplier = percentageDecrease / 100;
-
-    // Build query — filter by currency if provided
-    const query = { walletBalance: { $lt: 0 }, deletedAt: null };
-    if (currencyCode) {
-        query.currency = currencyCode.toUpperCase();
-    }
-
-    const usersInDebt = await User.find(query).select('_id walletBalance creditLimit creditUsed currency');
-
-    if (usersInDebt.length === 0) {
-        return { usersAdjusted: 0, totalAdjustment: 0, totalUsersInDebt: 0, errors: [] };
-    }
-
-    let usersAdjusted = 0;
-    let totalAdjustment = 0;
-    const errors = [];
-
-    for (const user of usersInDebt) {
-        try {
-            const balanceBefore = safeRound(user.walletBalance);
-            const adjustment = safeRound(Math.abs(balanceBefore) * multiplier);
-
-            // Skip negligible adjustments (less than 0.01)
-            if (adjustment < 0.01) continue;
-
-            // ADD the adjustment (debt relief — balance moves toward 0)
-            const balanceAfter = safeRound(balanceBefore + adjustment);
-            const creditLimit = safeRound(Math.abs(Number(user.creditLimit || 0)));
-
-            // Recalculate credit usage
-            const creditUsedAfter = balanceAfter < 0
-                ? safeRound(Math.min(Math.abs(balanceAfter), creditLimit))
-                : 0;
-
-            // Atomic balance update
-            await User.findByIdAndUpdate(user._id, {
-                $set: {
-                    walletBalance: balanceAfter,
-                    creditUsed: creditUsedAfter,
-                },
-            });
-
-            // Create auditable wallet transaction
-            await WalletTransaction.create({
-                userId: user._id,
-                type: TRANSACTION_TYPES.DEBT_ADJUSTMENT,
-                amount: adjustment,
-                balanceBefore,
-                balanceAfter,
-                reference: null,
-                status: 'COMPLETED',
-                description: `Debt relief due to ${currencyCode || 'currency'} rate decrease (${percentageDecrease}%)`,
-            });
-
-            usersAdjusted++;
-            totalAdjustment = safeRound(totalAdjustment + adjustment);
-        } catch (err) {
-            errors.push({ userId: user._id.toString(), error: err.message });
-        }
-    }
-
-    // Single audit log for the bulk operation
-    createAuditLog({
-        actorId: actor.actorId,
-        actorRole: actor.actorRole,
-        action: ADMIN_ACTIONS.DEBT_ADJUSTED,
-        entityType: ENTITY_TYPES.WALLET,
-        entityId: null,
-        metadata: {
-            type: 'BULK_DEBT_DEFLATION',
-            percentageDecrease,
-            usersAdjusted,
-            totalAdjustment,
-            totalUsersInDebt: usersInDebt.length,
-            errors: errors.length > 0 ? errors : undefined,
-        },
-        ipAddress: actor.ipAddress,
-        userAgent: actor.userAgent,
-    });
-
-    return { usersAdjusted, totalAdjustment, totalUsersInDebt: usersInDebt.length, errors };
-};
+const adjustNegativeBalancesForInflation=(percentage,actor,currency,session)=>adjustDebtBatch('INFLATION',percentage,actor,currency,session);
+const adjustNegativeBalancesForDeflation=(percentage,actor,currency,session)=>adjustDebtBatch('DEFLATION',percentage,actor,currency,session);
 
 module.exports = {
     listWallets,

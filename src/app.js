@@ -67,14 +67,21 @@ app.use(
 // ── Request Parsing ───────────────────────────────────────────────────────────
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(require('./shared/security/inputGuard'));
+app.use(require('./shared/security/requestContext').middleware);
+app.disable('x-powered-by');
+const trustedProxies = String(process.env.TRUSTED_PROXY_CIDRS || '').split(',').map(x => x.trim()).filter(Boolean);
+app.set('trust proxy', trustedProxies.length ? trustedProxies : false);
 
 // ── Logging ───────────────────────────────────────────────────────────────────
+morgan.token('url-path', (req) => req.path);
 if (config.env !== 'test') {
-    app.use(morgan(config.env === 'production' ? 'combined' : 'dev'));
+    app.use(morgan(':method :url-path :status :response-time ms'));
 }
 
 // ── Static Files ──────────────────────────────────────────────────────────────
 // Serve uploaded files (deposit receipts, etc.) from /uploads
+app.use('/uploads', require('./shared/security/privateUploads'));
 app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
 
 // ── Passport (OAuth strategies) ───────────────────────────────────────────────

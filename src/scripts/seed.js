@@ -11,6 +11,7 @@
  */
 
 require('dotenv').config();
+if (process.env.NODE_ENV === 'production') throw new Error('Production seeding is prohibited.');
 
 const mongoose = require('mongoose');
 const config = require('../config/config');
@@ -68,13 +69,13 @@ const seed = async () => {
             admin = await User.create({
                 name: 'Platform Admin',
                 email: 'admin@platform.com',
-                password: 'Admin@1234',
+                password: require('crypto').randomBytes(24).toString('base64url'),
                 role: ROLES.ADMIN,
                 groupId: standardGroup._id,
                 walletBalance: 0,
                 creditLimit: 0,
             });
-            console.log(`✅ Admin created → email: admin@platform.com | password: Admin@1234`);
+            console.log('Local seed account created; use the authenticated password reset workflow.');
         } else {
             admin = adminExists;
             console.log(`ℹ️  Admin already exists (id: ${admin._id})`);
@@ -87,13 +88,13 @@ const seed = async () => {
             customer = await User.create({
                 name: 'Test Customer',
                 email: 'customer@platform.com',
-                password: 'Customer@1234',
+                password: require('crypto').randomBytes(24).toString('base64url'),
                 role: ROLES.CUSTOMER,
                 groupId: standardGroup._id,  // Admin-overridden to Standard for testing
                 walletBalance: 500,           // Pre-loaded wallet for testing
                 creditLimit: 200,
             });
-            console.log(`✅ Customer created → email: customer@platform.com | password: Customer@1234`);
+            console.log('Local seed account created; use the authenticated password reset workflow.');
             console.log(`   walletBalance: $500 | creditLimit: $200 | group: Standard`);
         } else {
             customer = customerExists;

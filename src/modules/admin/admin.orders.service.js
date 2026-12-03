@@ -168,54 +168,33 @@ const getOrderById = async (id) => {
  * @param {string} adminId
  */
 const retryOrder = async (orderId, adminId) => {
-    const order = await Order.findById(orderId)
-        .populate({ path: 'productId', populate: { path: 'provider' } });
-
-    if (!order) throw new NotFoundError('Order');
-
-    if (order.status !== ORDER_STATUS.FAILED) {
-        throw new BusinessRuleError(
-            `Only FAILED orders can be retried. Current status: ${order.status}`,
-            'INVALID_STATUS_FOR_RETRY'
-        );
-    }
-
-    const providerDoc = order.productId?.provider;
-    if (!providerDoc) {
-        throw new BusinessRuleError('No provider linked to this order\'s product.', 'NO_PROVIDER');
-    }
-
-    const adapter = getProviderAdapter(providerDoc);
-    const externalProductId = order.providerProductId ?? order.externalProductId;
-    if (!externalProductId) {
-        throw new BusinessRuleError('Order has no externalProductId — cannot retry.', 'NO_EXTERNAL_ID');
-    }
-
-    // Place the order at the provider
-    const providerResult = await adapter.placeOrder({
-        productId: externalProductId,
-        quantity: order.quantity,
-        playerData: order.orderFieldsValues ?? {},
+    await require('../../shared/security/transaction')(async session => {
+        const order = await Order.findById(orderId).session(session);
+        if (!order) throw new NotFoundError('Order');
+        if (order.status !== ORDER_STATUS.FAILED) throw new BusinessRuleError('Only definitely failed orders can be retried.', 'INVALID_STATUS_FOR_RETRY');
+        const rejected = require('../providers/statusMapper').requiresRefund(order.providerStatus);
+        if ((order.dispatchStartedAt || order.providerOrderId) && !rejected) {
+            throw new BusinessRuleError('Supplier outcome must be reconciled before retry.', 'PROVIDER_RECONCILIATION_REQUIRED');
+        }
+        if (order.refunded) {
+            const amount=await require('../../shared/security/refundCurrency').reversal(order,session);
+            if (!Number.isFinite(amount) || amount <= 0) {
+                throw new BusinessRuleError('Legacy refund must be reconciled before retry.', 'REFUND_RECONCILIATION_REQUIRED');
+            }
+            await require('../wallet/wallet.service').debitWalletAtomic({ userId:order.userId,amount,reference:order._id,
+                description:'Admin retry: reverse previous refund', session });
+        }
+        order.status=ORDER_STATUS.PROCESSING; order.refunded=false; order.refundedAt=null; order.refundedAmount=0;
+        order.dispatchStartedAt=null; order.providerOrderId=null; order.retryCount=(order.retryCount||0)+1;
+        await order.save({session});
+        const actor=await User.findById(adminId).select('role').session(session);
+        await require('../audit/audit.service').writeAuditLog({actorId:adminId,actorRole:actor?.role||ACTOR_ROLES.ADMIN,
+            action:ADMIN_ACTIONS.ORDER_RETRIED,entityType:ENTITY_TYPES.ORDER,entityId:order._id,
+            metadata:{retryCount:order.retryCount},session});
     });
-
-    // Update order with new provider reference
-    order.status = ORDER_STATUS.PROCESSING;
-    order.providerOrderId = providerResult.orderId ?? order.providerOrderId;
-    order.retryCount = (order.retryCount ?? 0) + 1;
-    await order.save();
-
-    createAuditLog({
-        actorId: adminId,
-        actorRole: ACTOR_ROLES.ADMIN,
-        action: ADMIN_ACTIONS.ORDER_RETRIED,
-        entityType: ENTITY_TYPES.ORDER,
-        entityId: order._id,
-        metadata: { orderId, providerOrderId: order.providerOrderId, retryCount: order.retryCount },
-    });
-
-    return order;
+    await require('../orders/orderFulfillment.service').executeOrder(orderId);
+    return Order.findById(orderId);
 };
-
 // ─── Manual Refund ────────────────────────────────────────────────────────
 
 /**
@@ -430,66 +409,38 @@ const syncOrderProviderStatus = async (orderId, adminId) => {
  *   - Cannot complete a FAILED (refunded) order
  */
 const completeOrder = async (orderId, adminId) => {
-    const order = await Order.findById(orderId);
-    if (!order) throw new NotFoundError('Order');
-
-    // Hard stop — already completed, nothing to do
-    if (order.status === ORDER_STATUS.COMPLETED) {
-        throw new BusinessRuleError('Order is already completed.', 'ALREADY_COMPLETED');
-    }
-
-    const before = order.status;
-
-    // ── Forced-completion path ────────────────────────────────────────────
-    // If the order was previously refunded (FAILED / PARTIAL / CANCELED),
-    // the user has already received their money back. The admin is explicitly
-    // overriding — we must re-deduct the original amount unconditionally,
-    // even if it drives the wallet into debt.
-    const wasRefunded = order.refunded === true ||
-        [ORDER_STATUS.FAILED, ORDER_STATUS.PARTIAL, ORDER_STATUS.CANCELED].includes(order.status);
-
-    if (wasRefunded) {
-        // Determine the exact amount to re-deduct:
-        //   chargedAmount is the total the user originally paid.
-        //   Fall back to walletDeducted for legacy orders.
-        const reDeductAmount = Number(order.chargedAmount || order.walletDeducted || 0);
-
-        if (reDeductAmount > 0) {
-            await forcedDebitWallet({
-                userId: order.userId,
-                amount: reDeductAmount,
-                reference: order._id,
-                description: `Admin forced completion re-deduction for order #${order.orderNumber || order._id} (previously refunded ${reDeductAmount} ${order.currency || 'USD'})`,
-            });
+    const completed = await require('../../shared/security/transaction')(async session => {
+        const order = await Order.findById(orderId).session(session);
+        if (!order) throw new NotFoundError('Order');
+        if (order.status === ORDER_STATUS.COMPLETED) throw new BusinessRuleError('Order already completed.', 'ALREADY_COMPLETED');
+        if (order.refunded) {
+            // Use the actual refund, never the full purchase amount after a partial refund.
+            let refundedAmount = Number(order.refundedAmount || 0);
+            if (!refundedAmount) {
+                const rows = await require('../wallet/walletTransaction.model').WalletTransaction.find({
+                    reference: order._id, userId:order.userId, type:'REFUND',
+                    ...(order.refundedAt ? { createdAt:{ $gte:new Date(order.refundedAt.getTime()-1000) } } : {}),
+                }).session(session);
+                if (rows.length !== 1) throw new BusinessRuleError('Legacy refund requires reconciliation.', 'REFUND_RECONCILIATION_REQUIRED');
+                refundedAmount = rows[0].amount;
+            }
+            if (!Number.isFinite(refundedAmount) || refundedAmount <= 0) {
+                throw new BusinessRuleError('Refund amount requires reconciliation.', 'REFUND_RECONCILIATION_REQUIRED');
+            }
+            if(order.refundedAmount)refundedAmount=await require('../../shared/security/refundCurrency').reversal(order,session);
+            await forcedDebitWallet({ userId: order.userId, amount:refundedAmount, reference:order._id,
+                description:'Admin completion: reverse actual refund', session });
         }
-
-        // Clear the refund flags so the order is in a clean completed state
-        order.refunded    = false;
-        order.refundedAt  = null;
-    }
-
-    order.status = ORDER_STATUS.COMPLETED;
-    await order.save();
-
-    createAuditLog({
-        actorId: adminId,
-        actorRole: ACTOR_ROLES.ADMIN,
-        action: ADMIN_ACTIONS.ORDER_COMPLETED,
-        entityType: ENTITY_TYPES.ORDER,
-        entityId: order._id,
-        metadata: {
-            action: wasRefunded ? 'forced_complete_with_rededuction' : 'manual_complete',
-            previousStatus: before,
-            newStatus: ORDER_STATUS.COMPLETED,
-            reDeducted: wasRefunded,
-        },
+        order.status=ORDER_STATUS.COMPLETED; order.refunded=false; order.refundedAt=null; order.refundedAmount=0;
+        await order.save({ session });
+        await require('../audit/audit.service').writeAuditLog({ actorId:adminId,actorRole:ACTOR_ROLES.ADMIN,
+            action:ADMIN_ACTIONS.ORDER_COMPLETED, entityType:ENTITY_TYPES.ORDER, entityId:order._id,
+            metadata:{ orderId:String(order._id), status:order.status },session });
+        return order;
     });
-
-    notifyOrderCompleted(order, { source: 'admin_manual' });
-
-    return order;
+    notifyOrderCompleted(completed, { source:'admin_manual' });
+    return completed;
 };
-
 // ─── Unified Status Update ────────────────────────────────────────────────────
 
 /**

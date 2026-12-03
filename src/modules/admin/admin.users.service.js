@@ -405,61 +405,27 @@ const updateSupervisorPermissions = async (id, permissions, adminId) => {
  * old-currency amount.
  */
 const updateUserCurrency = async (id, currency, adminId) => {
-    const user = await _findOrFail(id);
-    const code = currency.toUpperCase();
-
-    // Same currency → no-op
-    if (user.currency === code) return user;
-
-    // Validate new currency exists and is active
-    const { Currency } = require('../currency/currency.model');
-    const newCurrencyDoc = await Currency.findOne({ code, isActive: true });
-    if (!newCurrencyDoc) {
-        throw new BusinessRuleError(`Currency '${code}' is not active or does not exist.`, 'INVALID_CURRENCY');
-    }
-
-    // Fetch old currency rate (USD = 1)
-    const oldCode = user.currency || 'USD';
-    let oldRate = 1;
-    if (oldCode !== 'USD') {
-        const oldCurrencyDoc = await Currency.findOne({ code: oldCode });
-        if (oldCurrencyDoc) oldRate = oldCurrencyDoc.platformRate;
-    }
-    const newRate = newCurrencyDoc.platformRate;
-
-    // Convert balance
-    const { convertBalance } = require('../../shared/utils/currencyMath');
-    const previousBalance = user.walletBalance;
-    const newBalance = convertBalance(previousBalance, oldRate, newRate);
-
-    // Atomic update — currency + balance together
-    const previousCurrency = user.currency;
-    const updated = await User.findByIdAndUpdate(
-        id,
-        { $set: { currency: code, walletBalance: newBalance } },
-        { new: true }
-    ).populate('groupId', 'name percentage isActive');
-
-    createAuditLog({
-        actorId: adminId,
-        actorRole: ACTOR_ROLES.ADMIN,
-        action: ADMIN_ACTIONS.USER_UPDATED,
-        entityType: ENTITY_TYPES.USER,
-        entityId: user._id,
-        metadata: {
-            field: 'currency',
-            previousCurrency,
-            newCurrency: code,
-            previousBalance,
-            newBalance,
-            oldRate,
-            newRate,
-        },
+    return require('../../shared/security/transaction')(async session => {
+        const user=await User.findById(id).session(session);
+        if(!user||user.deletedAt)throw new NotFoundError('User');
+        const code=currency.toUpperCase();if(user.currency===code)return user;
+        const {Currency}=require('../currency/currency.model');
+        const next=await Currency.findOne({code,isActive:true}).session(session);
+        if(!next)throw new BusinessRuleError('Currency is not active.','INVALID_CURRENCY');
+        const oldCode=user.currency||'USD';const old=oldCode==='USD'?null:await Currency.findOne({code:oldCode}).session(session);
+        if(oldCode!=='USD'&&!old)throw new BusinessRuleError('Original currency rate is missing.','INVALID_CURRENCY');
+        const oldRate=oldCode==='USD'?1:old.platformRate,newRate=code==='USD'?1:next.platformRate;
+        const {convertBalance}=require('../../shared/utils/currencyMath');
+        const before={currency:oldCode,walletBalance:user.walletBalance,creditLimit:user.creditLimit,creditUsed:user.creditUsed};
+        user.currency=code;user.walletBalance=convertBalance(user.walletBalance,oldRate,newRate);
+        user.creditLimit=convertBalance(user.creditLimit||0,oldRate,newRate);user.creditUsed=convertBalance(user.creditUsed||0,oldRate,newRate);
+        await user.save({session});
+        await require('../audit/audit.service').writeAuditLog({actorId:adminId,actorRole:ACTOR_ROLES.ADMIN,
+            action:ADMIN_ACTIONS.USER_UPDATED,entityType:ENTITY_TYPES.USER,entityId:user._id,
+            metadata:{field:'currency',before,after:{currency:code,walletBalance:user.walletBalance,creditLimit:user.creditLimit,creditUsed:user.creditUsed},oldRate,newRate},session});
+        return user;
     });
-
-    return updated;
 };
-
 // ─── Reset Password ───────────────────────────────────────────────────────────
 
 /**

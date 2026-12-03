@@ -114,10 +114,15 @@ const createOrder = async ({
     customerInput = null,
 }) => {
     // â”€â”€ Pre-transaction: Idempotency Check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    if (!Number.isSafeInteger(Number(quantity)) || Number(quantity) <= 0) throw new BusinessRuleError('Quantity must be a positive integer.', 'INVALID_QUANTITY');
+    const fingerprint = require('../../shared/security/orderFingerprint')({ productId,quantity,orderFieldsValues,customerInput });
     if (idempotencyKey) {
         const existing = await Order.findOne({ userId, idempotencyKey })
             .populate('productId', 'name basePrice executionType providerProduct');
         if (existing) {
+            if ((existing.requestFingerprint && existing.requestFingerprint !== fingerprint) || String(existing.productId?._id || existing.productId) !== String(productId) || existing.quantity !== Number(quantity)) {
+                throw new BusinessRuleError('Idempotency key payload mismatch.', 'IDEMPOTENCY_CONFLICT');
+            }
             return { order: existing, idempotent: true };
         }
     }
@@ -362,6 +367,7 @@ const _attemptCreateOrder = async (
 
         // â”€â”€ 6. Create Order â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         const orderData = {
+            requestFingerprint: require('../../shared/security/orderFingerprint')({productId,quantity,orderFieldsValues,customerInput:validatedCustomerInput}),
             _id: orderId,
             userId,
             productId: product._id,
@@ -398,6 +404,8 @@ const _attemptCreateOrder = async (
                 session.endSession();
                 const existing = await Order.findOne({ userId, idempotencyKey })
                     .populate('productId', 'name basePrice executionType providerProduct');
+                const fingerprint = require('../../shared/security/orderFingerprint')({productId,quantity,orderFieldsValues,customerInput:validatedCustomerInput});
+                if (existing && ((existing.requestFingerprint && existing.requestFingerprint !== fingerprint) || existing.quantity !== Number(quantity) || String(existing.productId?._id || existing.productId) !== String(productId))) throw new BusinessRuleError('Idempotency key payload mismatch.', 'IDEMPOTENCY_CONFLICT');
                 return { order: existing, idempotent: true };
             }
             throw createErr;
@@ -566,9 +574,11 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
 
         // Fallback: if both split fields are 0 but chargedAmount exists,
         // treat chargedAmount as a pure wallet charge (legacy orders).
-        const refundWallet = walletPortion > 0 ? walletPortion : Number(order.chargedAmount || 0);
-        const refundCredit = creditPortion;
-        const totalRefund = refundWallet + refundCredit;
+        const originalRefund = walletPortion > 0 ? walletPortion : Number(order.chargedAmount || 0);
+        const conversion = await require('../../shared/security/refundCurrency').calculate(order,originalRefund,session);
+        const refundWallet = conversion.amount;
+        const refundCredit = 0;
+        const totalRefund = refundWallet;
 
         if (totalRefund <= 0) {
             throw new BusinessRuleError(
@@ -582,6 +592,7 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
         order.failedAt = new Date();
         order.refundedAt = new Date();
         order.refunded = true;
+        require('../../shared/security/refundCurrency').record(order,conversion);
         await order.save({ session });
 
         // â”€â”€ Credit the wallet with the exact original amounts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -590,7 +601,7 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
             walletDeducted: refundWallet,
             creditUsedAmount: refundCredit,
             reference: order._id,
-            description: `Refund for failed order #${order.orderNumber || order._id} (${totalRefund} ${order.currency || 'USD'})`,
+            description: `Refund for failed order #${order.orderNumber || order._id} (${totalRefund} ${conversion.currency})`,
             session,
         });
 
@@ -609,7 +620,7 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
             entityId: order._id,
             metadata: {
                 userId: order.userId,
-                currency: order.currency,
+                currency: conversion.currency,
                 walletRefunded: refundWallet,
                 creditRefunded: refundCredit,
                 totalRefund,
@@ -629,7 +640,7 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
                 walletRefunded: refundWallet,
                 creditRefunded: refundCredit,
                 totalRefund,
-                currency: order.currency,
+                currency: conversion.currency,
             },
         });
 
@@ -640,7 +651,7 @@ const markOrderAsFailed = async (orderId, auditContext = null) => {
         });
         notifyOrderRefunded(order, {
             refundAmount: totalRefund,
-            currency: order.currency,
+            currency: conversion.currency,
             source: 'manual_refund',
             reason: 'MANUAL_REFUND',
         });
@@ -708,13 +719,16 @@ const processOrderRefund = async (orderId, remains = 0, auditContext = null) => 
             );
         }
 
-        const remainsCount = Math.max(0, parseInt(remains, 10) || 0);
+        if (!Number.isInteger(Number(remains)) || Number(remains) < 0 || Number(remains) > order.quantity) {
+            throw new BusinessRuleError('Invalid refundable quantity.', 'INVALID_REFUND_QUANTITY');
+        }
+        const remainsCount = Number(remains);
         const isPartial = remainsCount > 0 && remainsCount < order.quantity;
 
         let refundAmount;
         if (isPartial) {
             // Proportional refund based on undelivered quantity
-            refundAmount = Math.floor((remainsCount / order.quantity) * chargedAmount);
+            refundAmount = Number(((remainsCount / order.quantity) * chargedAmount).toFixed(2));
         } else {
             // Full refund
             refundAmount = chargedAmount;
@@ -727,8 +741,12 @@ const processOrderRefund = async (orderId, remains = 0, auditContext = null) => 
             );
         }
 
+        const conversion = await require('../../shared/security/refundCurrency').calculate(order,refundAmount,session,
+            isPartial ? new (require('decimal.js'))(remainsCount).div(order.quantity).toString() : '1');
+        refundAmount = conversion.amount;
         // Update order state before wallet mutation for idempotency.
         order.refunded = true;
+        require('../../shared/security/refundCurrency').record(order,conversion);
         order.refundedAt = new Date();
         if (isPartial) {
             order.remains = remainsCount;
@@ -774,7 +792,7 @@ const processOrderRefund = async (orderId, remains = 0, auditContext = null) => 
                 remains: remainsCount,
                 quantity: order.quantity,
                 isPartial,
-                currency: order.currency,
+                currency: conversion.currency,
             },
         });
 
@@ -787,14 +805,14 @@ const processOrderRefund = async (orderId, remains = 0, auditContext = null) => 
                 orderId: order._id,
                 orderNumber: order.orderNumber,
                 refundAmount,
-                currency: order.currency,
+                currency: conversion.currency,
                 reason: isPartial ? 'PARTIAL_DELIVERY' : 'ORDER_CANCELED',
             },
         });
 
         notifyOrderRefunded(order, {
             refundAmount,
-            currency: order.currency,
+            currency: conversion.currency,
             source: auditContext?.notificationSource || (isPartial ? 'partial_refund' : 'order_refund'),
             reason: auditContext?.notificationReason || (isPartial ? 'PARTIAL_DELIVERY' : 'ORDER_CANCELED'),
             providerRejected: auditContext?.providerRejected === true,
@@ -818,22 +836,19 @@ const processOrderRefund = async (orderId, remains = 0, auditContext = null) => 
 // -----------------------------------------------------------------------------
 
 const markOrderAsCompleted = async (orderId) => {
-    const order = await Order.findById(orderId);
-    if (!order) throw new NotFoundError('Order');
-
-    if (order.status !== ORDER_STATUS.PENDING) {
-        throw new BusinessRuleError(
-            `Cannot complete an order with status '${order.status}'.`,
-            'INVALID_STATUS_TRANSITION'
-        );
-    }
-
-    order.status = ORDER_STATUS.COMPLETED;
-    await order.save();
-    notifyOrderCompleted(order, { source: 'manual_service' });
-    return order;
+    const order=await require('../../shared/security/transaction')(async session=>{
+        const updated=await Order.findOneAndUpdate({_id:orderId,status:ORDER_STATUS.PENDING,refunded:false},
+            {$set:{status:ORDER_STATUS.COMPLETED}},{new:true,session});
+        if(!updated){
+            if(!await Order.exists({_id:orderId}).session(session))throw new NotFoundError('Order');
+            throw new BusinessRuleError('Order cannot be completed from its current state.','INVALID_STATUS_TRANSITION');
+        }
+        await require('../audit/audit.service').writeAuditLog({actorId:'000000000000000000000001',actorRole:ACTOR_ROLES.SYSTEM,
+            action:ORDER_ACTIONS.COMPLETED,entityType:ENTITY_TYPES.ORDER,entityId:updated._id,metadata:{source:'manual_service'},session});
+        return updated;
+    });
+    notifyOrderCompleted(order,{source:'manual_service'});return order;
 };
-
 // -----------------------------------------------------------------------------
 // QUERIES
 // -----------------------------------------------------------------------------
@@ -861,7 +876,7 @@ const listOrdersForUser = async (userId, {
     }
     if (from || to) {
         filter.createdAt = {};
-        if (from) filter.createdAt.$gte = new Date(from);
+        if (from) filter.createdAt.$gte = new Date(/^\d{4}-\d{2}-\d{2}$/.test(String(from)) ? `${from}T00:00:00.000` : from);
         // The UI submits date-only values from its date picker. Preserve the
         // previous inclusive end-date behavior instead of stopping at midnight.
         const normalizedTo = String(to ?? '').trim();

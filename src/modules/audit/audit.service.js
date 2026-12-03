@@ -10,7 +10,7 @@ const REDACTED_KEYS = new Set([
     'password', 'passwordhash', 'hashedpassword',
     'token', 'accesstoken', 'refreshtoken', 'jwt',
     'secret', 'apikey', 'privatekey', 'creditcard',
-    'cvv', 'ssn',
+    'cvv', 'ssn', 'apitoken', 'effectiveToken'.toLowerCase(), 'twofactorotp', 'twofactortemptoken', 'authorization', 'cookie', 'smtp_pass',
 ]);
 
 /**
@@ -76,7 +76,10 @@ const _write = async ({
     metadata = null,
     ipAddress = null,
     userAgent = null,
+    session = null,
 }) => {
+    const context = require('../../shared/security/requestContext').storage.getStore();
+    if (context?.actorId) { actorId=context.actorId;actorRole=context.actorRole;ipAddress=context.ipAddress;userAgent=context.userAgent; }
     // Guard: unknown action strings are programming errors, not runtime errors.
     if (!ALL_ACTIONS.includes(action)) {
         throw new Error(`[Audit] Unknown action constant: '${action}'`);
@@ -90,7 +93,8 @@ const _write = async ({
         ? deepFreeze(sanitize(metadata))
         : null;
 
-    await AuditLog.create({
+    await AuditLog.create([{
+        correlationId:context?.id || null,
         actorId,
         actorRole,
         action,
@@ -99,7 +103,7 @@ const _write = async ({
         metadata: safeMetadata,
         ipAddress,
         userAgent,
-    });
+    }], session ? { session } : {});
 };
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -210,6 +214,7 @@ const getActorAuditLogs = async (actorId, { page = 1, limit = 20 } = {}) => {
 };
 
 module.exports = {
+    writeAuditLog: _write,
     createAuditLog,
     getEntityAuditLogs,
     getActorAuditLogs,

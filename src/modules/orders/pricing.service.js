@@ -37,6 +37,8 @@ const { toDecimal, toStr, isPositive, multiply, add } = require('../../shared/ut
  * @throws {BusinessRuleError} if inputs are invalid
  */
 const calculateFinalPrice = (basePrice, percentage) => {
+    if ((typeof basePrice !== 'number' && typeof basePrice !== 'string') || String(basePrice).trim()==='' || !Number.isFinite(Number(basePrice))) throw new BusinessRuleError('Invalid base price.','INVALID_BASE_PRICE');
+    if ((typeof percentage !== 'number' && typeof percentage !== 'string') || String(percentage).trim()==='') throw new BusinessRuleError('Invalid percentage.','INVALID_PERCENTAGE');
     const base = toDecimal(basePrice);
     if (base.isNegative()) {
         throw new BusinessRuleError(
@@ -53,7 +55,7 @@ const calculateFinalPrice = (basePrice, percentage) => {
     }
 
     // basePrice + basePrice * (percentage / 100)
-    const markup = multiply(basePrice, String(pct / 100));
+    const markup = multiply(basePrice, toDecimal(percentage).dividedBy(100).toString());
     return add(basePrice, markup);
 };
 

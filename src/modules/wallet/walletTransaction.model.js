@@ -30,6 +30,7 @@ const walletTransactionSchema = new mongoose.Schema(
             index: true,
         },
 
+        executionCurrency: {type:String,default:null},
         type: {
             type: String,
             enum: Object.values(TRANSACTION_TYPES),

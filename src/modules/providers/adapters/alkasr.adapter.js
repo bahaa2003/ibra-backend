@@ -48,7 +48,7 @@
  * The adapter NEVER throws for placeOrder() — all failures return { success: false }.
  */
 
-const axios = require('axios');
+const axios = require('../../..//shared/security/supplierHttp');
 const crypto = require('crypto');
 const { BaseProviderAdapter } = require('./base.adapter');
 
@@ -90,8 +90,9 @@ const _normaliseAlkasrStatus = (alkasrStatus) => {
         case 'cancelled':
         case 'canceled':
         case 'cancel':
-        default:
             return 'Cancelled';
+        default:
+            return 'Pending';
     }
 };
 
@@ -219,7 +220,7 @@ class AlkasrVipAdapter extends BaseProviderAdapter {
 
             // Check for explicit API-level failure
             const topStatus = String(data.status ?? '').toUpperCase();
-            if (topStatus !== 'OK' && data.success === false) {
+            if (data.success === false || ['REJECT','REJECTED','FAILED','CANCELLED','CANCELED'].includes(topStatus)) {
                 return {
                     success: false,
                     providerOrderId: null,
@@ -234,6 +235,7 @@ class AlkasrVipAdapter extends BaseProviderAdapter {
             const providerOrderId = innerData.order_id ?? innerData.id ?? innerData.orderId ?? null;
 
             if (!providerOrderId) {
+                throw new Error('Supplier outcome uncertain: missing order identifier');
                 return {
                     success: false,
                     providerOrderId: null,
@@ -252,13 +254,7 @@ class AlkasrVipAdapter extends BaseProviderAdapter {
             };
 
         } catch (err) {
-            return {
-                success: false,
-                providerOrderId: null,
-                providerStatus: 'Cancelled',
-                rawResponse: err.providerBody ?? { message: err.message },
-                errorMessage: err.message,
-            };
+            throw err; // Transport failure cannot establish supplier rejection.
         }
     }
 
@@ -320,7 +316,7 @@ class AlkasrVipAdapter extends BaseProviderAdapter {
             }));
         }
 
-        const list = data.data ?? data;
+        const list = data.orders ?? data.data ?? data;
         if (Array.isArray(list)) {
             return list.map((item) => ({
                 providerOrderId: String(item.order_id ?? item.id),

@@ -50,6 +50,8 @@ const requirePermission = (...permissions) => (req, res, next) => {
         return next();
     }
 
+    if (req.user.role !== 'SUPERVISOR') throw new AuthorizationError('Staff access required.');
+
     const userPermissions = Array.isArray(req.user.permissions)
         ? req.user.permissions
         : [];
@@ -82,6 +84,8 @@ const requireAnyPermission = (...permissions) => (req, res, next) => {
     if (allowedPermissions.length === 0) {
         return next();
     }
+
+    if (req.user.role !== 'SUPERVISOR') throw new AuthorizationError('Staff access required.');
 
     const userPermissions = Array.isArray(req.user.permissions)
         ? req.user.permissions

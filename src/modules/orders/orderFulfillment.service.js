@@ -58,19 +58,6 @@ const {
  * @returns {Promise<boolean>} true if refund was applied, false if already refunded
  */
 const refundFailedOrder = async (order, notificationContext = {}) => {
-    // Compare-and-swap: only proceeds when refunded===false
-    const swapped = await Order.findOneAndUpdate(
-        { _id: order._id, refunded: false },
-        { $set: { refunded: true, refundedAt: new Date() } },
-        { new: true }
-    );
-
-    if (!swapped) {
-        // Already refunded by a concurrent call
-        return false;
-    }
-
-    // Execute the wallet refund inside its own session
     const session = await mongoose.startSession();
     try {
         session.startTransaction({
@@ -78,6 +65,11 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
             writeConcern: { w: 'majority' },
         });
 
+        const swapped = await Order.findOneAndUpdate(
+            { _id: order._id, refunded: false, status: { $in: [ORDER_STATUS.FAILED, ORDER_STATUS.CANCELED, ORDER_STATUS.PARTIAL] } },
+            { $set: { refunded: true, refundedAt: new Date() } }, { new: true, session });
+        if (!swapped) { await session.abortTransaction(); return false; }
+        order = swapped;
         // ── Use the EXACT amounts originally deducted ────────────────────
         // NEVER do a live currency conversion. Exchange rates fluctuate.
         // The user must receive back exactly what was taken from their wallet.
@@ -90,13 +82,16 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
         const creditPortion = Number(order.creditUsedAmount || 0);
 
         // Fallback: if split fields are 0 but chargedAmount exists, use it
-        const refundWallet = walletPortion > 0 ? walletPortion : Number(order.chargedAmount || 0);
-        const refundCredit = creditPortion;
-        const totalRefund = refundWallet + refundCredit;
+        const originalRefund = walletPortion > 0 ? walletPortion : Number(order.chargedAmount || 0);
+        const conversion = await require('../../shared/security/refundCurrency').calculate(order,originalRefund,session);
+        const refundWallet = conversion.amount;
+        const refundCredit = 0;
+        const totalRefund = refundWallet;
+        await Order.updateOne({ _id:order._id }, { $set:{ refundedAmount:totalRefund,refundCurrency:conversion.currency,refundUsdAmount:conversion.usdAmount,refundRateSnapshot:conversion.rate } }, { session });
 
         if (totalRefund <= 0) {
             // Nothing to refund — undo the CAS flag and bail
-            await Order.findByIdAndUpdate(order._id, { $set: { refunded: false, refundedAt: null } });
+            await session.abortTransaction();
             console.error(`[Fulfillment] refundFailedOrder: order ${order._id} has 0 refundable amount (walletDeducted=${order.walletDeducted}, chargedAmount=${order.chargedAmount})`);
             return false;
         }
@@ -106,7 +101,7 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
             walletDeducted: refundWallet,
             creditUsedAmount: refundCredit,
             reference: order._id,
-            description: `Auto-refund: provider order ${order.providerOrderId ?? 'N/A'} failed (${totalRefund} ${order.currency || 'USD'})`,
+            description: `Auto-refund: provider order ${order.providerOrderId ?? 'N/A'} failed (${totalRefund} ${conversion.currency})`,
             session,
         });
 
@@ -122,7 +117,7 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
             metadata: {
                 orderId: order._id.toString(),
                 providerOrderId: order.providerOrderId,
-                currency: order.currency,
+                currency: conversion.currency,
                 walletRefunded: refundWallet,
                 creditRefunded: refundCredit,
                 totalRefund,
@@ -143,14 +138,14 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
                 walletRefunded: refundWallet,
                 creditRefunded: refundCredit,
                 totalRefund,
-                currency: order.currency,
+                currency: conversion.currency,
                 reason: 'PROVIDER_ORDER_FAILED',
             },
         });
 
         notifyOrderRefunded(order, {
             refundAmount: totalRefund,
-            currency: order.currency,
+            currency: conversion.currency,
             source: notificationContext.source || 'provider_failure',
             reason: notificationContext.reason || 'PROVIDER_ORDER_FAILED',
             providerRejected: notificationContext.providerRejected === true,
@@ -161,14 +156,14 @@ const refundFailedOrder = async (order, notificationContext = {}) => {
     } catch (err) {
         if (session.inTransaction()) await session.abortTransaction();
         // Undo the refunded=true flag so the next retry can attempt again
-        await Order.findByIdAndUpdate(order._id, { $set: { refunded: false, refundedAt: null } });
+
         throw err;
     } finally {
         try { session.endSession(); } catch (_) { /* already ended */ }
     }
 };
 const { getProviderAdapter } = require('../providers/adapters/adapter.factory');
-const Provider = require('../providers/provider.model');
+const { Provider } = require('../providers/provider.model');
 const { Product } = require('../products/product.model');
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -209,8 +204,8 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
         return { order: null, placed: false, refunded: false };
     }
 
-    // Guard: only attempt execution once
-    if (order.status !== ORDER_STATUS.PROCESSING) {
+    // Claim is durable and is never automatically released after an uncertain network result.
+    if (order.status !== ORDER_STATUS.PROCESSING || order.dispatchStartedAt) {
         return { order, placed: false, refunded: false };
     }
 
@@ -240,14 +235,14 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
 
             // Mark FAILED with clear diagnostic message
             const now = new Date();
-            await Order.findByIdAndUpdate(orderId, {
+            if (!(await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, {
                 $set: {
                     status: ORDER_STATUS.FAILED,
                     providerRawResponse: { error: resolveErr.message },
                     failedAt: now,
                     lastCheckedAt: now,
                 },
-            });
+            }))) return { order:await Order.findById(orderId),placed:false,refunded:false };
 
             createAuditLog({
                 actorId, actorRole, ipAddress, userAgent,
@@ -299,53 +294,27 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     // ── Call the provider ──────────────────────────────────────────────────────
     console.log(`[Fulfillment] Placing order ${orderId} with provider…`);
 
+    const claim = await Order.findOneAndUpdate({ _id: orderId, status: ORDER_STATUS.PROCESSING,
+        dispatchStartedAt: null, refunded: false }, { $set: { dispatchStartedAt: new Date() } }, { new: true });
+    if (!claim) return { order: await Order.findById(orderId), placed: false, refunded: false };
     let result;
     try {
         result = await resolvedProvider.placeOrder({
             externalProductId: externalProductId ?? String(order.productId._id),
             quantity: order.quantity,
-            ...mappedCustomerFields,   // ← spread translated customer fields onto params
+            ...mappedCustomerFields,
+            productId:externalProductId ?? String(order.productId._id),
+            amount:order.quantity,
+            referenceId:String(order._id),
+            externalProductId:externalProductId ?? String(order.productId._id),
+            quantity:order.quantity,   // ← spread translated customer fields onto params
         });
     } catch (err) {
-        // Classify the error: transient (network/timeout) vs hard rejection.
-        //
-        // TRANSIENT → keep PROCESSING so the cron can retry later.
-        //   Refunding immediately on a network blip would cause a double-loss:
-        //   the provider may have already accepted and queued the order.
-        //
-        // HARD FAILURE → order cannot proceed → mark FAILED + refund.
-        const isTransient =
-            err.code === 'ECONNABORTED'  ||
-            err.code === 'ETIMEDOUT'     ||
-            err.code === 'ECONNRESET'    ||
-            err.code === 'ENOTFOUND'     ||
-            err.response?.status === 503 ||
-            err.response?.status === 504 ||
-            String(err.message ?? '').toLowerCase().includes('timeout');
-
-        if (isTransient) {
-            console.warn(`[Fulfillment] Transient error placing order ${orderId} — leaving PROCESSING for cron retry:`, err.message);
-            // Return a synthetic "still pending" result — DO NOT refund.
-            result = {
-                success: true,
-                providerOrderId: null,
-                providerStatus: 'Pending',         // → stays PROCESSING
-                rawResponse: { message: err.message, isTransient: true },
-                errorMessage: null,
-            };
-        } else {
-            // Hard failure: provider explicitly rejected or gave an unexpected error.
-            result = {
-                success: false,
-                providerOrderId: null,
-                providerStatus: 'Cancelled',
-                rawResponse: err.providerBody ?? { message: err.message },
-                errorMessage: err.message,
-            };
-        }
+        await Order.findOneAndUpdate({ _id: orderId, status: ORDER_STATUS.PROCESSING }, {
+            $set: { status: ORDER_STATUS.MANUAL_REVIEW, lastCheckedAt: new Date(),
+                providerRawResponse: { message: 'Provider outcome uncertain; reconcile before refund or retry.' } } });
+        return { order: await Order.findById(orderId), placed: false, refunded: false };
     }
-
-    console.log(`[Fulfillment] Provider response for order ${orderId}:`, JSON.stringify(result));
 
     // ── Interpret result ───────────────────────────────────────────────────────
     let newStatus;
@@ -364,8 +333,19 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     // ── Persist the provider response onto the order ───────────────────────────
     const now = new Date();
 
-    if (newStatus === ORDER_STATUS.FAILED) {
-        await Order.findByIdAndUpdate(orderId, {
+    if (newStatus === ORDER_STATUS.PARTIAL) {
+        const remains = Number(result.rawResponse?.remains ?? result.rawResponse?.data?.remains);
+        if (!Number.isInteger(remains) || remains <= 0 || remains >= order.quantity) {
+            await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, { $set:{status:ORDER_STATUS.MANUAL_REVIEW,providerOrderId:result.providerOrderId} });
+            return { order:await Order.findById(orderId),placed:true,refunded:false };
+        }
+        const changed=await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, {
+            $set:{status:ORDER_STATUS.PARTIAL,providerOrderId:result.providerOrderId,providerStatus:result.providerStatus,remains} });
+        if (changed) await require('./order.service').processOrderRefund(orderId,remains,auditContext);
+        return { order:await Order.findById(orderId),placed:true,refunded:Boolean(changed) };
+    }
+    if (newStatus === ORDER_STATUS.FAILED || newStatus === ORDER_STATUS.CANCELED) {
+        if (!(await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, {
             $set: {
                 status: ORDER_STATUS.FAILED,
                 providerStatus: result.providerStatus,
@@ -374,7 +354,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
                 failedAt: now,
                 lastCheckedAt: now,
             },
-        });
+        }))) return { order:await Order.findById(orderId),placed:false,refunded:false };
 
         // Audit: placement failed
         createAuditLog({
@@ -420,14 +400,14 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
 
     if (newStatus === ORDER_STATUS.PROCESSING) {
         // Case B: pending — save providerOrderId, cron will poll
-        await Order.findByIdAndUpdate(orderId, {
+        if (!(await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, {
             $set: {
                 providerOrderId: result.providerOrderId,
                 providerStatus: result.providerStatus,
                 providerRawResponse: result.rawResponse,
                 lastCheckedAt: now,
             },
-        });
+        }))) return { order:await Order.findById(orderId),placed:false,refunded:false };
 
         createAuditLog({
             actorId, actorRole, ipAddress, userAgent,
@@ -445,7 +425,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
     }
 
     // Case A: Completed immediately
-    await Order.findByIdAndUpdate(orderId, {
+    if (!(await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, {
         $set: {
             status: ORDER_STATUS.COMPLETED,
             providerOrderId: result.providerOrderId,
@@ -453,7 +433,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
             providerRawResponse: result.rawResponse,
             lastCheckedAt: now,
         },
-    });
+    }))) return { order:await Order.findById(orderId),placed:false,refunded:false };
 
     createAuditLog({
         actorId, actorRole, ipAddress, userAgent,
@@ -483,19 +463,25 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
 
     // ─── END OF TOP-LEVEL CRASH GUARD ──────────────────────────────────────
     } catch (fatalErr) {
-        // Something completely unexpected crashed — mark FAILED + refund
+        // Never refund an order after dispatch when the supplier outcome is uncertain.
+        const claimed = await Order.findById(orderId).catch(() => null);
+        if (claimed?.dispatchStartedAt) {
+            await Order.findOneAndUpdate({ _id: orderId, status: ORDER_STATUS.PROCESSING }, { $set: { status: ORDER_STATUS.MANUAL_REVIEW } });
+            return { order: await Order.findById(orderId), placed: false, refunded: false };
+        }
+        // Failure before dispatch is safe to compensate.
         console.error(`[Fulfillment] FATAL crash in executeOrder for ${orderId}:`, fatalErr);
 
         try {
             const now = new Date();
-            await Order.findByIdAndUpdate(orderId, {
+            if (!(await Order.findOneAndUpdate({ _id:orderId,status:ORDER_STATUS.PROCESSING,refunded:false }, {
                 $set: {
                     status: ORDER_STATUS.FAILED,
                     providerRawResponse: { fatalError: fatalErr.message, stack: fatalErr.stack },
                     failedAt: now,
                     lastCheckedAt: now,
                 },
-            });
+            }))) return { order:await Order.findById(orderId),placed:false,refunded:false };
 
             const freshOrder = await Order.findById(orderId);
             if (freshOrder) {
@@ -532,7 +518,7 @@ const executeOrder = async (orderId, provider = null, auditContext = null) => {
  * @returns {Promise<{ action: 'completed'|'failed'|'pending'|'skipped' }>}
  */
 const processOrderStatusResult = async (order, statusResult) => {
-    if (order.status !== ORDER_STATUS.PROCESSING) {
+    if (order.status !== ORDER_STATUS.PROCESSING || (statusResult.providerOrderId && String(statusResult.providerOrderId) !== String(order.providerOrderId))) {
         return { action: 'skipped' };
     }
 
@@ -545,16 +531,16 @@ const processOrderStatusResult = async (order, statusResult) => {
 
         if (newRetry >= MAX_RETRY_COUNT) {
             // Exceeded retry limit → force-fail
-            await Order.findByIdAndUpdate(order._id, {
+            if (!(await Order.findOneAndUpdate({ _id:order._id, status:ORDER_STATUS.PROCESSING, refunded:false }, {
                 $set: {
-                    status: ORDER_STATUS.FAILED,
+                    status: ORDER_STATUS.MANUAL_REVIEW,
                     providerStatus: providerStatus,
                     providerRawResponse: statusResult.rawResponse,
                     retryCount: newRetry,
                     failedAt: now,
                     lastCheckedAt: now,
                 },
-            });
+            }))) return { action:'skipped' };
 
             createAuditLog({
                 actorId: order.userId,
@@ -581,10 +567,7 @@ const processOrderStatusResult = async (order, statusResult) => {
             const freshOrder = await Order.findById(order._id);
             let refundIssued = false;
             try {
-                refundIssued = await refundFailedOrder(freshOrder, {
-                    source: 'retry_limit_exceeded',
-                    reason: 'RETRY_LIMIT_EXCEEDED',
-                });
+                // Poll exhaustion is not proof of rejection. Preserve the charge for reconciliation.
             } catch (e) {
                 console.error(`[Fulfillment] Refund error (retry limit) for ${order._id}:`, e.message);
             }
@@ -594,32 +577,32 @@ const processOrderStatusResult = async (order, statusResult) => {
                 notifyUser: !(refundIssued || freshOrder?.refunded === true),
             });
 
-            return { action: 'failed' };
+            return { action: 'pending' };
         }
 
         // Not yet at limit — just update retry count and lastCheckedAt
-        await Order.findByIdAndUpdate(order._id, {
+        if (!(await Order.findOneAndUpdate({ _id:order._id, status:ORDER_STATUS.PROCESSING, refunded:false }, {
             $set: {
                 providerStatus: providerStatus,
                 providerRawResponse: statusResult.rawResponse,
                 retryCount: newRetry,
                 lastCheckedAt: now,
             },
-        });
+        }))) return { action:'skipped' };
 
         return { action: 'pending' };
     }
 
     // Terminal: Completed — no refund needed
     if (!requiresRefund(providerStatus)) {
-        await Order.findByIdAndUpdate(order._id, {
+        if (!(await Order.findOneAndUpdate({ _id:order._id, status:ORDER_STATUS.PROCESSING, refunded:false }, {
             $set: {
                 status: ORDER_STATUS.COMPLETED,
                 providerStatus: providerStatus,
                 providerRawResponse: statusResult.rawResponse,
                 lastCheckedAt: now,
             },
-        });
+        }))) return { action:'skipped' };
 
         createAuditLog({
             actorId: order.userId,
@@ -657,9 +640,13 @@ const processOrderStatusResult = async (order, statusResult) => {
         const remainsStr = statusResult?.rawResponse?.remains
             || statusResult?.rawResponse?.data?.remains
             || '0';
-        const remains = parseInt(remainsStr, 10) || 0;
+        const remains = Number(remainsStr);
+        if (!Number.isInteger(remains) || remains <= 0 || remains >= order.quantity) {
+            await Order.findOneAndUpdate({ _id:order._id,status:ORDER_STATUS.PROCESSING,refunded:false }, { $set:{status:ORDER_STATUS.MANUAL_REVIEW} });
+            return { action:'pending' };
+        }
 
-        await Order.findByIdAndUpdate(order._id, {
+        if (!(await Order.findOneAndUpdate({ _id:order._id, status:ORDER_STATUS.PROCESSING, refunded:false }, {
             $set: {
                 status: ORDER_STATUS.PARTIAL,
                 providerStatus: providerStatus,
@@ -667,7 +654,7 @@ const processOrderStatusResult = async (order, statusResult) => {
                 remains: remains,
                 lastCheckedAt: now,
             },
-        });
+        }))) return { action:'skipped' };
 
         createAuditLog({
             actorId: order.userId,
@@ -702,7 +689,7 @@ const processOrderStatusResult = async (order, statusResult) => {
 
     if (mappedStatus === ORDER_STATUS.CANCELED) {
         // ── CANCELED: full refund ────────────────────────────────────────
-        await Order.findByIdAndUpdate(order._id, {
+        if (!(await Order.findOneAndUpdate({ _id:order._id, status:ORDER_STATUS.PROCESSING, refunded:false }, {
             $set: {
                 status: ORDER_STATUS.CANCELED,
                 providerStatus: providerStatus,
@@ -710,7 +697,7 @@ const processOrderStatusResult = async (order, statusResult) => {
                 failedAt: now,
                 lastCheckedAt: now,
             },
-        });
+        }))) return { action:'skipped' };
 
         createAuditLog({
             actorId: order.userId,
@@ -761,7 +748,7 @@ const processOrderStatusResult = async (order, statusResult) => {
     }
 
     // ── FAILED (internal failures, rejected) — existing refund path ──────
-    await Order.findByIdAndUpdate(order._id, {
+    if (!(await Order.findOneAndUpdate({ _id:order._id, status:ORDER_STATUS.PROCESSING, refunded:false }, {
         $set: {
             status: ORDER_STATUS.FAILED,
             providerStatus: providerStatus,
@@ -769,7 +756,7 @@ const processOrderStatusResult = async (order, statusResult) => {
             failedAt: now,
             lastCheckedAt: now,
         },
-    });
+    }))) return { action:'skipped' };
 
     createAuditLog({
         actorId: order.userId,
@@ -880,7 +867,7 @@ const pollProcessingOrders = async (providerOverride = null) => {
 
         await Promise.all(exhausted.map(async (order) => {
             try {
-                const manualReviewOrder = await Order.findByIdAndUpdate(order._id, {
+                const manualReviewOrder = await Order.findOneAndUpdate({ _id:order._id,status:ORDER_STATUS.PROCESSING,refunded:false }, {
                     $set: {
                         status: ORDER_STATUS.MANUAL_REVIEW,
                         lastCheckedAt: now,

@@ -14,9 +14,9 @@ const {
 // =============================================================================
 
 const createProvider = async ({ name, baseUrl, apiKey, apiToken, syncInterval, isActive }) => {
-    const existing = await Provider.findOne({ name: new RegExp(`^${name}$`, 'i') });
-    if (existing) throw new ConflictError(`A provider named '${name}' already exists.`);
-
+    const escaped = require('../../shared/utils/escapeRegex').escapeRegex(name);
+    const existing = await Provider.findOne({ name: new RegExp('^' + escaped + '$', 'i') });
+    if (existing) throw new ConflictError('A provider with this name already exists.');
     return Provider.create({ name, baseUrl, apiKey, apiToken, syncInterval, isActive });
 };
 
@@ -37,12 +37,10 @@ const updateProvider = async (providerId, updates) => {
         Object.entries(updates).filter(([k]) => allowed.includes(k))
     );
 
-    const p = await Provider.findByIdAndUpdate(
-        providerId,
-        { $set: safe },
-        { new: true, runValidators: true }
-    );
+    const p = await Provider.findById(providerId);
     if (!p) throw new NotFoundError('Provider');
+    Object.assign(p, safe);
+    await p.save();
     return p;
 };
 
