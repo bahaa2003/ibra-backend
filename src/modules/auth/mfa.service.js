@@ -43,7 +43,10 @@ const issue=async(user,kind,proof={})=>{
 };
 const restricted=user=>({requiresMfaEnrollment:true,token:tokens.sign(user,'mfa-enroll-session'),user:safe(user)});
 const login=async user=>{
- if(tokens.privileged(user)&&!user.totpEnabled)return restricted(user);
+ if(tokens.privileged(user)&&!user.totpEnabled){
+  active(user);
+  return null;
+ }
  if(user.totpEnabled)return issue(user,'login');
  return null;
 };
@@ -51,7 +54,7 @@ const context=async raw=>{
  const auth=tokens.verify(raw);if(!['access','mfa-enroll-session'].includes(auth.purpose))deny();
  const user=await User.findById(auth.id).select(fields);active(user);
  if(auth.sessionVersion!==(user.sessionVersion||'0'))deny();
- if(auth.purpose==='access'&&tokens.requiresMfa(user)&&(!auth.mfa||(tokens.privileged(user)&&!user.totpEnabled)))deny();
+ if(auth.purpose==='access'&&tokens.requiresMfa(user)&&!auth.mfa)deny();
  return {user,auth};
 };
 const access=(user,proof)=>({token:tokens.sign(user,'access',{mfaVerified:true,mfaAt:proof.mfaAt??Math.floor(clock.now()/1000),sessionStartedAt:proof.sessionStartedAt,absoluteExp:proof.absoluteExp??proof.sessionExpiresAt}),user:safe(user)});

@@ -57,8 +57,8 @@ const authenticate = catchAsync(async (req, res, next) => {
         );
     }
 
-    if (tokens.requiresMfa(currentUser) && (!decoded.mfa || (tokens.privileged(currentUser) && !currentUser.totpEnabled))) {
-        throw new AppError('Authenticator enrollment or verification required.', 403, 'MFA_REQUIRED');
+    if (tokens.requiresMfa(currentUser) && !decoded.mfa) {
+        throw new AppError('Two-factor verification required.', 403, 'MFA_REQUIRED');
     }
     req.auth = decoded;
     req.user = currentUser;

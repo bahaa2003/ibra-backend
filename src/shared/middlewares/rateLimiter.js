@@ -74,4 +74,48 @@ const loginAccountLimiter = rateLimit({
     skipSuccessfulRequests:true, standardHeaders:true, legacyHeaders:false,
     message:{success:false,code:'AUTH_RATE_LIMIT_EXCEEDED',message:'Too many failed login attempts. Try again later.'},
 });
-module.exports = { apiLimiter, authLimiter, walletLimiter,loginIpLimiter,loginAccountLimiter };
+
+const createAuthFlowLimiter = (scope, limit) => rateLimit({
+    store: new MongoRateStore(scope),
+    windowMs: 15 * 60 * 1000,
+    limit,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        code: 'AUTH_RATE_LIMIT_EXCEEDED',
+        message: 'Too many authentication attempts. Please try again later.',
+    },
+});
+
+const googleStartLimiter =
+    createAuthFlowLimiter('oauth-start', 30);
+
+const googleCallbackLimiter =
+    createAuthFlowLimiter('oauth-callback', 30);
+
+const oauthExchangeLimiter =
+    createAuthFlowLimiter('oauth-exchange', 30);
+
+const registrationLimiter =
+    createAuthFlowLimiter('register', 10);
+
+const resendVerificationLimiter =
+    createAuthFlowLimiter('email-resend', 5);
+
+const googleProfileLimiter =
+    createAuthFlowLimiter('google-profile', 10);
+
+module.exports = {
+    apiLimiter,
+    authLimiter,
+    walletLimiter,
+    loginIpLimiter,
+    loginAccountLimiter,
+    googleStartLimiter,
+    googleCallbackLimiter,
+    oauthExchangeLimiter,
+    registrationLimiter,
+    resendVerificationLimiter,
+    googleProfileLimiter
+};

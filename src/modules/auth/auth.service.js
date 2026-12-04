@@ -66,6 +66,19 @@ const TWO_FACTOR_TTL_MINUTES = 10;
 const PROFILE_COMPLETION_TTL_MINUTES = 10;
 const TWO_FACTOR_TTL_MS = TWO_FACTOR_TTL_MINUTES * 60 * 1000;
 
+const emailMfaAttempts = new (
+    require('../../shared/security/mongoRateStore')
+)('email-mfa-account-attempts');
+
+emailMfaAttempts.init({ windowMs: 900000 });
+
+const emailMfaIssuance = new (
+    require('../../shared/security/mongoRateStore')
+)('email-mfa-account-issuance');
+
+emailMfaIssuance.init({ windowMs: 900000 });
+
+
 const signTwoFactorTempToken = (user) => tokens.sign(user, TWO_FACTOR_PURPOSE, `${TWO_FACTOR_TTL_MINUTES}m`);
 
 const signProfileCompletionToken = (user) => tokens.sign(user, PROFILE_COMPLETION_PURPOSE, `${PROFILE_COMPLETION_TTL_MINUTES}m`);
@@ -110,6 +123,11 @@ const clearTwoFactorChallenge = async (user) => {
 };
 
 const issueTwoFactorChallenge = async (user) => {
+    const issued = await emailMfaIssuance.increment(String(user._id));
+    if (issued.totalHits > 5) {
+        throw new AuthenticationError('Too many code requests. Try again later.');
+    }
+
     const otp = generateOtp();
     const tempToken = signTwoFactorTempToken(user);
     const expiresAt = new Date(Date.now() + TWO_FACTOR_TTL_MS);
@@ -184,6 +202,11 @@ const verifyTwoFactorChallenge = async (user, { otp, tempToken }, enable = false
         $or: [{ twoFactorAttempts: { $lt: 5 } }, { twoFactorAttempts: { $exists: false } }],
     }, { $inc: { twoFactorAttempts: 1 } }, { new: true });
     if (!attempted) throw new AuthenticationError('Two-factor challenge expired or attempt limit reached.');
+
+    const attempts = await emailMfaAttempts.increment(String(user._id));
+    if (attempts.totalHits > 10) {
+        throw new AuthenticationError('Too many verification attempts. Try again later.');
+    }
     if (!timingSafeCompareHex(user.twoFactorOtp, hashSecret(otp))) {
         throw new BusinessRuleError('Invalid two-factor code.', 'INVALID_OTP');
     }
@@ -372,7 +395,7 @@ const login = async ({ email, password }) => {
 
     const authenticatorResult = await mfa.login(user);
     if (authenticatorResult) return authenticatorResult;
-    if (user.isTwoFactorEnabled) {
+    if (tokens.privileged(user) || user.isTwoFactorEnabled) {
         const challenge = await issueTwoFactorChallenge(user);
         return {
             requires2FA: true,
@@ -494,7 +517,7 @@ const loginWithGoogle = async (user) => {
 
     const authenticatorResult = await mfa.login(user);
     if (authenticatorResult) return authenticatorResult;
-    if (user.isTwoFactorEnabled) {
+    if (tokens.privileged(user) || user.isTwoFactorEnabled) {
         return { requires2FA: true, ...(await issueTwoFactorChallenge(user)) };
     }
 
@@ -647,7 +670,12 @@ const verify2FA = async ({ otp, tempToken, requestId }) => {
         throw new AuthenticationError('Your account is not active. Contact an administrator.');
     }
 
-    if (tokens.privileged(user) || user.totpEnabled) throw new AuthenticationError('Authenticator verification required.');
+    if (user.deletedAt || !user.verified) {
+        throw new AuthenticationError('Account unavailable.');
+    }
+    if (user.totpEnabled) {
+        throw new AuthenticationError('Authenticator verification required.');
+    }
     await verifyTwoFactorChallenge(user, { otp, tempToken: tokenToVerify });
 
     const token = signToken(user, {mfaVerified:true,sessionStartedAt:decoded.sessionStartedAt,absoluteExp:decoded.sessionExpiresAt});

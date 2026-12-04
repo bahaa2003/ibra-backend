@@ -28,7 +28,15 @@ const validate = require('../../shared/middlewares/validate');
 const authenticate = require('../../shared/middlewares/authenticate');
 const { body } = require('express-validator');
 const config = require('../../config/config');
-const { authLimiter } = require('../../shared/middlewares/rateLimiter');
+const {
+    authLimiter,
+    googleStartLimiter,
+    googleCallbackLimiter,
+    oauthExchangeLimiter,
+    registrationLimiter,
+    resendVerificationLimiter,
+    googleProfileLimiter
+} = require('../../shared/middlewares/rateLimiter');
 
 const router = Router();
 router.use('/mfa', require('./mfa.routes'));
@@ -52,7 +60,7 @@ const requireGoogleConfig = (req, res, next) => {
  * @desc   Create a new customer account + send verification email
  * @access Public
  */
-router.post('/register', authLimiter, registerValidation, validate, authController.register);
+router.post('/register', registrationLimiter, registerValidation, validate, authController.register);
 
 /**
  * @route  POST /api/auth/login
@@ -71,7 +79,7 @@ router.post('/2fa/disable', authLimiter, authenticate, disable2FAValidation, val
 router.post('/verify-2fa', authLimiter, verify2FAValidation, validate, authController.verify2FA);
 router.post(
     '/google/complete-profile',
-    authLimiter,
+    googleProfileLimiter,
     completeGoogleProfileValidation,
     validate,
     authController.completeGoogleProfile
@@ -94,7 +102,7 @@ router.get('/verify-email', authController.verifyEmail);
  */
 router.post(
     '/resend-verification',
-    authLimiter,
+    resendVerificationLimiter,
     [
         body('email')
             .isEmail().withMessage('A valid email address is required.')
@@ -114,7 +122,7 @@ router.post(
 router.get(
     '/google',
     requireGoogleConfig,
-    authLimiter, oauth.start,
+    googleStartLimiter, oauth.start,
     (req, res, next) => passport.authenticate('google', { scope: ['profile', 'email'], session: false, state: req.oauthState })(req, res, next)
 );
 
@@ -125,7 +133,7 @@ router.get(
  */
 router.get(
     '/google/callback',
-    requireGoogleConfig, oauth.callback,
+    requireGoogleConfig, googleCallbackLimiter, oauth.callback,
     passport.authenticate('google', {
         session: false,
         failureRedirect: '/api/auth/google/failure',
@@ -138,7 +146,7 @@ router.get(
  * @desc   Generic fallback when Google OAuth fails
  * @access Public
  */
-router.post('/oauth/exchange', authLimiter, require('../../shared/utils/catchAsync')(async (req, res) => {
+router.post('/oauth/exchange', oauthExchangeLimiter, require('../../shared/utils/catchAsync')(async (req, res) => {
     const id = await oauth.exchange(req.body.code, req.body.verifier);
     const { User } = require('../users/user.model');
     const user = await User.findById(id).select('+sessionVersion');
