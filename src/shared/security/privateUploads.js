@@ -15,7 +15,14 @@ module.exports = (req, res, next) => {
             const filename = decoded.slice('/deposits/'.length);
             if (!/^[a-zA-Z0-9_-]+\.(png|jpe?g|webp|gif|pdf)$/i.test(filename)) throw new AppError('File not found.',404,'NOT_FOUND');
             const storedPath = `/uploads/deposits/${filename}`;
-            const query = { receiptImage: storedPath };
+            const query = {
+                receiptImage: {
+                    $in: [
+                        storedPath,
+                        storedPath.slice(1)
+                    ]
+                }
+            };
             const staff = req.user.role === 'ADMIN' || (req.user.role === 'SUPERVISOR' && req.user.permissions?.includes('topups.review'));
             if (!staff) query.userId = req.user._id;
             if (!await DepositRequest.exists(query)) throw new AppError('File not found.',404,'NOT_FOUND');
