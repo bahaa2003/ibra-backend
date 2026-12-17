@@ -1,0 +1,60 @@
+{
+  "project": "IBRA",
+  "port": 5000,
+  "listenerPresent": true,
+  "workingDirectory": "/srv/IBRA/releases/20261204-security/backend",
+  "executable": "/opt/ms-node22/bin/node",
+  "user": "site-ibra",
+  "safeEnvironmentSettings": {
+    "NODE_ENV": "production"
+  },
+  "environmentVariableNames": [
+    "HOME",
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "LANG",
+    "LOGNAME",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+    "NODE_ENV",
+    "PATH",
+    "SYSTEMD_EXEC_PID",
+    "USER"
+  ],
+  "systemdService": "ibra-backend.service",
+  "systemdSettings": [
+    "Restart=on-failure",
+    "RestartUSec=5s",
+    "MemoryMax=infinity",
+    "LimitNOFILE=524288",
+    "WorkingDirectory=/srv/IBRA/releases/20261204-security/backend",
+    "User=site-ibra",
+    "Group=site-ibra",
+    "ActiveState=active"
+  ],
+  "nginxRouting": [
+    {
+      "serverNames": [
+        "ibrastore.app",
+        "www.ibrastore.app"
+      ],
+      "roots": [
+        "/var/www/ibra-ui-20261204-021424"
+      ],
+      "loopbackProxyTargets": [
+        "http://127.0.0.1:5000/api/",
+        "http://127.0.0.1:5000/uploads/"
+      ]
+    },
+    {
+      "serverNames": [
+        "ibrastore.app",
+        "www.ibrastore.app"
+      ],
+      "roots": [],
+      "loopbackProxyTargets": []
+    }
+  ],
+  "scope": "Partial production runtime inventory. Secrets and full deployment configurations excluded.",
+  "githubBaseCommit": "fe3dea82aaa7bea01fafd5e06ea419079af2e6f1"
+}
