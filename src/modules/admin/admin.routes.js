@@ -301,6 +301,16 @@ router.get('/settings', authorizeRoles('ADMIN'), settingsCtrl.listSettings);
 router.get('/settings/:key', authorizeRoles('ADMIN'), settingsCtrl.getSettingByKey);
 router.patch('/settings/:key', authorizeRoles('ADMIN'), validateBody(schemas.updateSetting), settingsCtrl.updateSetting);
 
+// Seasonal decorations (New Year look) — ADMIN only; the public read is /api/theme/seasonal.
+router.get('/theme/seasonal', authorizeRoles('ADMIN'), catchAsync(async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    sendSuccess(res, await require('../theme/seasonal.service').get({ bypassCache: true }));
+}));
+router.put('/theme/seasonal', authorizeRoles('ADMIN'), catchAsync(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    sendSuccess(res, await require('../theme/seasonal.service').update(req.body, req.user._id), 'Seasonal theme saved');
+}));
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // DEPOSITS
 // ═══════════════════════════════════════════════════════════════════════════════

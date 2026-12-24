@@ -29,6 +29,7 @@ const adminRoutes = require('./modules/admin/admin.routes');    // ← dashboard
 const meRoutes = require('./modules/me/me.routes');          // ← user panel
 const currencyRoutes = require('./modules/currency/currency.routes');
 const uploadRoutes = require('./shared/routes/upload.routes');
+const seasonalRoutes = require('./modules/theme/seasonal.routes');
 const path = require('path');
 // Seed default settings on startup (idempotent, no-op if already seeded)
 require('./modules/admin/setting.model').seedDefaultSettings().catch(() => { });
@@ -120,6 +121,7 @@ app.use(`${API_PREFIX}/notifications`, notificationRoutes);
 app.use(`${API_PREFIX}/me/notifications`, notificationRoutes);
 app.use(`${API_PREFIX}/providers`, providerRoutes);
 app.use(`${API_PREFIX}/client`, clientRoutes);
+app.use(`${API_PREFIX}/theme`, seasonalRoutes);
 
 // ── User Panel ─────────────────────────────────────────────────────────────────
 app.use(`${API_PREFIX}/me`, meRoutes);
